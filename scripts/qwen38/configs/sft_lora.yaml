@@ -93,5 +93,5 @@ sft_train:
         qsa_indexer_kl_coef: 0.01
   use_sequence_packing: false
   use_remove_padding: false
-  device_mapping: list(range(0,8))
+  device_mapping: list(range(0,${oc.decode:${oc.env:ROLL_DEVICE_COUNT,8}}))
   infer_batch_size: 1
