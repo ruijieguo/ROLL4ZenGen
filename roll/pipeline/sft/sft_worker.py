@@ -35,7 +35,13 @@ class SFTWorker(Worker):
             if checkpoint is None and isinstance(resume, str):
                 checkpoint = resume
             if checkpoint:
-                self.strategy.load_checkpoint(load_dir=download_model(checkpoint), tag="checkpoint")
+                # Frozen external assets (the PLE n-gram tables) are not part of
+                # the training checkpoint; the resumed run points at the model
+                # directory that holds them instead of copying 335 GiB around.
+                self.strategy.load_checkpoint(
+                    load_dir=download_model(checkpoint), tag="checkpoint",
+                    external_asset_path=os.environ.get("ROLL_EXTERNAL_ASSET_PATH"),
+                )
         self.logger.info(f"{self.worker_name} initialized")
 
     @register(Dispatch.DP_MP_COMPUTE, clear_cache=False, prefetch=True)

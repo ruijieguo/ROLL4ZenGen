@@ -2068,38 +2068,82 @@ class MegatronTrainStrategy(MegatronInferStrategy, TrainStrategy):
             self.model.models = self.models_wrapped
 
         # load optimizer
+        # A full-parameter distributed optimizer checkpoint is ~1.5 TB, and
+        # loading it aborts inside Ray's task receiver on this stack before any
+        # Python error surfaces. Restoring the model weights and the RNG is the
+        # part that always worked, so a warm start that re-initialises Adam
+        # moments is offered explicitly: weights and data position continue,
+        # optimizer state starts fresh.
+        model_only_resume = os.environ.get("ROLL_RESUME_MODEL_ONLY", "0") == "1"
         optimizer_checkpoint = get_checkpoint_dir(
             load_dir, iteration=1, return_base_dir=self.megatron_train_args.use_distributed_optimizer
         )
-        if self.megatron_train_args.use_distributed_optimizer:
+        if model_only_resume:
+            logger.warning(
+                "ROLL_RESUME_MODEL_ONLY=1: skipping optimizer and scheduler restore; "
+                "AdamW moments restart at the checkpoint's weights"
+            )
+        if self.megatron_train_args.use_distributed_optimizer and not model_only_resume:
             optimizer_checkpoint = os.path.join(optimizer_checkpoint, DIST_OPTIMIZER_DIR)
         logger.info(
             f"Loading optimizer from {optimizer_checkpoint}, process_index: {self.megatron_train_args.process_index}"
         )
 
-        if self.megatron_train_args.use_distributed_optimizer:
-            model_shared_state_dict = self.model.sharded_state_dict()
-            sharded_state_dict = self.optimizer.sharded_state_dict(
-                model_shared_state_dict, is_loading=True, metadata=self.ckpt_sharding_metadata
+        # The save path allocates the lazy all-CPU AdamW state before serializing
+        # (prepare_cpu_adam_for_checkpoint); loading into an empty Hybrid state is
+        # the mirrored hazard and is opt-in until a run confirms it is the cause.
+        if self.megatron_train_args.optimizer_cpu_offload:
+            from roll.third_party.megatron.checkpoint_optimizer_state import (
+                install_cpu_optimizer_state_placement,
             )
-            load_strategy = dist_checkpointing.serialization.get_default_load_sharded_strategy(optimizer_checkpoint)
-            load_strategy = FullyParallelLoadStrategyWrapper(
-                load_strategy, mpu.get_data_parallel_group(with_context_parallel=True)
+            # DistributedOptimizer.load_parameter_state allocates the whole local
+            # optimizer shard (exp_avg + exp_avg_sq + master) on the accelerator
+            # when the state is still empty. At tensor parallelism 1 that is ~87 GiB
+            # per rank, so the worker dies without a traceback; host placement is
+            # where a CPU-offloaded optimizer keeps them anyway.
+            if install_cpu_optimizer_state_placement():
+                logger.info("Allocating distributed-optimizer state placeholders on the host")
+        if (self.megatron_train_args.optimizer_cpu_offload
+                and os.environ.get("ROLL_PREINIT_CPU_ADAM_LOAD", "0") == "1"):
+            from roll.third_party.megatron.checkpoint_optimizer_state import (
+                ensure_cpu_adam_state_initialized,
             )
-            state_dict = dist_checkpointing.load(sharded_state_dict, optimizer_checkpoint, load_strategy)
-        else:
-            state_dict = torch.load(
-                os.path.join(optimizer_checkpoint, OPTIMIZER_NAME), map_location=self.megatron_train_args.device,
-                weights_only=False
-            )
-        self.optimizer.load_state_dict(state_dict)
+            logger.info("Pre-allocating all-CPU AdamW state before loading optimizer")
+            ensure_cpu_adam_state_initialized(self.optimizer)
 
-        # load lr_scheduler
-        scheduler_state = torch.load(os.path.join(load_dir, SCHEDULER_NAME))
-        # Megatron's loader calls step(increment=saved_num_steps). Restoring
-        # into an existing strategy must use the saved absolute position.
-        self.scheduler.num_steps = 0
-        self.scheduler.load_state_dict(scheduler_state)
+        if not model_only_resume:
+            if self.megatron_train_args.use_distributed_optimizer:
+                model_shared_state_dict = self.model.sharded_state_dict()
+                sharded_state_dict = self.optimizer.sharded_state_dict(
+                    model_shared_state_dict, is_loading=True, metadata=self.ckpt_sharding_metadata
+                )
+                load_strategy = dist_checkpointing.serialization.get_default_load_sharded_strategy(
+                    optimizer_checkpoint
+                )
+                # Loading the optimizer through FullyParallelLoadStrategyWrapper
+                # exchanges load plans across the data-parallel group, which spans
+                # all nodes here; on Ascend that aborts inside HCCL link setup
+                # (sal.cc nameSet failed) and then trips Ray's task_receiver
+                # assertion, killing the worker with no Python traceback.
+                if os.environ.get("ROLL_CKPT_SERIAL_OPTIMIZER_LOAD", "0") != "1":
+                    load_strategy = FullyParallelLoadStrategyWrapper(
+                        load_strategy, mpu.get_data_parallel_group(with_context_parallel=True)
+                    )
+                state_dict = dist_checkpointing.load(sharded_state_dict, optimizer_checkpoint, load_strategy)
+            else:
+                state_dict = torch.load(
+                    os.path.join(optimizer_checkpoint, OPTIMIZER_NAME),
+                    map_location=self.megatron_train_args.device,
+                    weights_only=False,
+                )
+            self.optimizer.load_state_dict(state_dict)
+
+            # load lr_scheduler
+            scheduler_state = torch.load(os.path.join(load_dir, SCHEDULER_NAME))
+            # Megatron's loader calls step(increment=saved_num_steps). Restoring
+            # into an existing strategy must use the saved absolute position.
+            self.scheduler.num_steps = 0
+            self.scheduler.load_state_dict(scheduler_state)
 
         # load model state dict
         release_gradients = (

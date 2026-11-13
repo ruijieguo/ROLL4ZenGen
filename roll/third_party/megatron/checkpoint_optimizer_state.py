@@ -35,6 +35,31 @@ def initialize_cpu_adamw_state(optimizer):
                 parameter.grad = previous_gradient
 
 
+def ensure_cpu_adam_state_initialized(optimizer):
+    """Allocate the lazy all-CPU AdamW state before a checkpoint is loaded into it.
+
+    Loading into a Hybrid optimizer whose CPU state is still empty makes Megatron
+    create the state entries itself, on whatever device it defaults to; at full
+    parameters that is tens of GiB per rank allocated the wrong way round and the
+    worker dies without a Python traceback. The save path already calls the
+    initializer, so the load path must do the same before ``load_state_dict``.
+    """
+    from megatron.core.optimizer.cpu_offloading import HybridDeviceOptimizer
+
+    if hasattr(optimizer, 'chained_optimizers'):
+        for child in optimizer.chained_optimizers:
+            ensure_cpu_adam_state_initialized(child)
+    elif isinstance(optimizer, HybridDeviceOptimizer):
+        if optimizer.gpu_optimizer is not None or not optimizer.cpu_optimizers:
+            return
+        if not all(isinstance(child, torch.optim.AdamW) for child in optimizer.cpu_optimizers):
+            return
+        for child in optimizer.cpu_optimizers:
+            initialize_cpu_adamw_state(child)
+    elif getattr(optimizer, 'optimizer', None) is not None:
+        ensure_cpu_adam_state_initialized(optimizer.optimizer)
+
+
 def prepare_cpu_adam_for_checkpoint(optimizer):
     """Synchronize native all-CPU Hybrid AdamW state before distributed save."""
     from megatron.core.optimizer.cpu_offloading import HybridDeviceOptimizer
@@ -239,6 +264,74 @@ def _verify_hybrid_checkpoint_contract():
             "Megatron's HybridDeviceOptimizer.dummy_step no longer uses the randn "
             "initialization this replacement branches ahead of; re-derive it."
         )
+
+
+_CPU_STATE_FLAG = "_qwen4_cpu_optimizer_state_placement"
+_CPU_STATE_ORIGINAL = "_qwen4_unpatched_load_parameter_state"
+
+
+def install_cpu_optimizer_state_placement() -> bool:
+    """Allocate distributed-optimizer load placeholders on the host, not the device.
+
+    ``DistributedOptimizer.load_parameter_state`` allocates ``exp_avg``,
+    ``exp_avg_sq`` and (precision-aware) the master shard with
+    ``device=torch.cuda.current_device()`` whenever the optimizer state is still
+    empty, which is always the case when a fresh process resumes a checkpoint.
+    The sizes are the *whole local shard*: with tensor parallelism 1 that is every
+    trainable parameter this rank owns, so at 128.8 B parameters the placeholders
+    reach ~87 GiB on the card and the process dies without a Python traceback.
+    With CPU-offloaded optimizers the state belongs on the host anyway, so this
+    patch points the placeholders there. Nothing changes when the optimizer is
+    device-resident.
+    """
+    from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
+
+    if getattr(DistributedOptimizer, _CPU_STATE_FLAG, False):
+        return True
+
+    original = DistributedOptimizer.load_parameter_state
+    if not hasattr(original, "__code__"):  # pragma: no cover - defensive
+        raise RuntimeError("DistributedOptimizer.load_parameter_state is not a Python method")
+
+    def patched(self, *args, **kwargs):
+        if not getattr(self.config, "optimizer_cpu_offload", False):
+            return original(self, *args, **kwargs)
+
+        import megatron.core.optimizer.distrib_optimizer as module
+
+        real_torch = module.torch
+
+        class _HostTorch:
+            def __getattr__(self, name):
+                return getattr(real_torch, name)
+
+            def empty(self, *a, **kw):
+                kw["device"] = "cpu"
+                return real_torch.empty(*a, **kw)
+
+        module.torch = _HostTorch()
+        try:
+            return original(self, *args, **kwargs)
+        finally:
+            module.torch = real_torch
+
+    setattr(DistributedOptimizer, _CPU_STATE_ORIGINAL, original)
+    DistributedOptimizer.load_parameter_state = patched
+    setattr(DistributedOptimizer, _CPU_STATE_FLAG, True)
+    return True
+
+
+def uninstall_cpu_optimizer_state_placement() -> bool:
+    from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
+
+    if not getattr(DistributedOptimizer, _CPU_STATE_FLAG, False):
+        return False
+    DistributedOptimizer.load_parameter_state = getattr(
+        DistributedOptimizer, _CPU_STATE_ORIGINAL
+    )
+    delattr(DistributedOptimizer, _CPU_STATE_ORIGINAL)
+    delattr(DistributedOptimizer, _CPU_STATE_FLAG)
+    return True
 
 
 def install_hybrid_checkpoint_patches() -> bool:
