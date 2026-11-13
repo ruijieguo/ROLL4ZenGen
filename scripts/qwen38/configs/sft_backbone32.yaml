@@ -27,7 +27,11 @@ resume_from_checkpoint: ${oc.decode:${oc.env:ROLL_RESUME_DIR,false}}
 # loader skip the "every shard in metadata.json must be here" check.
 checkpoint_config:
   type: file_system
-  output_dir: ${oc.env:ROLL_CKPT_DIR,./output/ckpt}
+  # Absolute on purpose: FileSystemUploader joins output_dir with the ckpt id and
+  # never resolves it, and a Ray worker's cwd is not the run directory, so a
+  # relative path lands elsewhere (or fails inside CheckpointManager.upload, which
+  # swallows the exception and leaves the local copy in place).
+  output_dir: ${oc.env:ROLL_CKPT_DIR,/out/ckpt}
   async_upload: false
 sequence_length: ${oc.decode:${oc.env:ROLL_SEQUENCE_LENGTH,8192}}
 prompt_key: instruction
@@ -72,12 +76,12 @@ sft_train:
   strategy_args:
     strategy_name: megatron_train
     strategy_config:
-      tensor_model_parallel_size: 1
+      tensor_model_parallel_size: 4
       pipeline_model_parallel_size: 1
       context_parallel_size: 1
-      expert_model_parallel_size: 32
-      expert_tensor_parallel_size: 1
-      sequence_parallel: false
+      expert_model_parallel_size: 8
+      expert_tensor_parallel_size: 4
+      sequence_parallel: true
       moe_grouped_gemm: true
       moe_token_dispatcher_type: alltoall
       use_distributed_optimizer: true
@@ -99,6 +103,11 @@ sft_train:
         checkpoint_cpu_offload: true
         vocab_loss_chunk_size: 256
         qsa_indexer_kl_coef: 0.01
+        # qwen4_exp defaults this to true, which routes MoE chunk sorting into
+        # TENPU's triton chunk-sort kernel; at ETP 4 that kernel needs 12 MB of UB
+        # against 192 KB and fails to compile. Off takes the torch.split/concat
+        # branch instead, which is slower but identical in semantics.
+        moe_permute_fusion: false
   use_sequence_packing: false
   use_remove_padding: false
   device_mapping: list(range(0,${oc.decode:${oc.env:ROLL_DEVICE_COUNT,8}}))
