@@ -273,7 +273,21 @@ def _load_base_checkpoint(
 def _load_dist_checkpoint(checkpoint_dir, models):
     logger.info(f"Reading dist model checkpoint from {checkpoint_dir}")
     sharded_state_dict = models.sharded_state_dict()
-    state_dict = dist_checkpointing.load(sharded_state_dict, checkpoint_dir)
+    # A multi-node cluster without shared storage leaves every node holding only
+    # the shards of its own ranks. ``validate_access_integrity`` (default True)
+    # demands that every shard named in metadata.json sits in this directory, so
+    # such a partial view is rejected before any data is read. Each rank only
+    # opens its own shard, so opting out is safe when the view is known to be
+    # partial by design; the strict default stays for everything else.
+    partial_view = os.environ.get("ROLL_DIST_CKPT_PARTIAL_VIEW", "0") == "1"
+    if partial_view:
+        logger.warning(
+            "ROLL_DIST_CKPT_PARTIAL_VIEW=1: skipping shard-access validation for %s; "
+            "only this rank's own shard has to be present", checkpoint_dir,
+        )
+    state_dict = dist_checkpointing.load(
+        sharded_state_dict, checkpoint_dir, validate_access_integrity=not partial_view
+    )
     return state_dict
 
 

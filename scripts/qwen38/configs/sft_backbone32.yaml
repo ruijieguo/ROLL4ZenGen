@@ -1,0 +1,105 @@
+# Engineering validation candidate; full-model acceptance is still pending.
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+
+exp_name: ${oc.env:ROLL_EXPERIMENT_NAME,qwen38-backbone-32}
+seed: 42
+logging_dir: ./output/logs
+output_dir: ${oc.env:ROLL_OUTPUT_DIR,./output/qwen38-backbone-32}
+pretrain: ${oc.env:MODEL_PATH}
+track_with: stdout
+num_gpus_per_node: 8
+# Full model and CPU Adam checkpoints exceed 1.7 TB on slow storage.
+rpc_timeout: 14400
+max_steps: ${oc.decode:${oc.env:ROLL_MAX_STEPS,100}}
+save_steps: ${oc.decode:${oc.env:ROLL_SAVE_STEPS,50}}
+eval_steps: ${oc.decode:${oc.env:ROLL_EVAL_STEPS,50}}
+logging_steps: 1
+max_ckpt_to_keep: 1
+# A string is the checkpoint directory to load; the default decodes to the bool
+# false so a normal run starts from the pretrained weights.
+resume_from_checkpoint: ${oc.decode:${oc.env:ROLL_RESUME_DIR,false}}
+# Without a shared filesystem every node keeps its own ranks' shards. The
+# file_system uploader flattens this node's rank directories into one path that
+# all of its ranks can name identically, and ROLL_DIST_CKPT_PARTIAL_VIEW lets the
+# loader skip the "every shard in metadata.json must be here" check.
+checkpoint_config:
+  type: file_system
+  output_dir: ${oc.env:ROLL_CKPT_DIR,./output/ckpt}
+  async_upload: false
+sequence_length: ${oc.decode:${oc.env:ROLL_SEQUENCE_LENGTH,8192}}
+prompt_key: instruction
+response_key: output
+global_template: native_nonthinking
+
+system_envs:
+  # QSA FlexAttention requires its compiled forward/backward kernel.
+  TORCH_COMPILE_DISABLE: '0'
+  NVTE_TORCH_COMPILE: '0'
+  TOKENIZERS_PARALLELISM: 'false'
+  CUDA_DEVICE_MAX_CONNECTIONS: '1'
+  PYTORCH_CUDA_ALLOC_CONF: 'expandable_segments:True'
+  OMP_NUM_THREADS: '2'
+  # NCCL_BUFFSIZE / NCCL_MAX_CTAS were removed (2026-10-18). The 1 MiB buffer was validated
+  # only on a single 8-GPU host; across nodes it makes the first data-parallel
+  # reduce-scatter of full-parameter training never complete (NCCL watchdog timeout at
+  # step 0). LoRA hid it because its gradients are tiny. Do not re-add for multi-node runs.
+
+validation:
+  data_args:
+    file_name: ${oc.env:ROLL_SFT_HELDOUT,output/sft-validation-data-v2/heldout.jsonl}
+    template: native_nonthinking
+
+sft_train:
+  model_args:
+    dtype: bf16
+    attn_implementation: sdpa
+    flash_attn: sdpa
+  training_args:
+    num_train_epochs: 1
+    per_device_train_batch_size: 1
+    gradient_accumulation_steps: 2
+    learning_rate: 1.0e-6
+    lr_scheduler_type: constant
+    warmup_steps: 0
+    weight_decay: 0.0
+  data_args:
+    file_name: ${oc.env:ROLL_SFT_TRAIN_DATA,output/sft-validation-data-v2/train-8k.jsonl}
+    template: native_nonthinking
+    preprocessing_num_workers: 1
+  strategy_args:
+    strategy_name: megatron_train
+    strategy_config:
+      tensor_model_parallel_size: 1
+      pipeline_model_parallel_size: 1
+      context_parallel_size: 1
+      expert_model_parallel_size: 32
+      expert_tensor_parallel_size: 1
+      sequence_parallel: false
+      moe_grouped_gemm: true
+      moe_token_dispatcher_type: alltoall
+      use_distributed_optimizer: true
+      accumulate_allreduce_grads_in_fp32: false
+      optimizer_cpu_offload: true
+      optimizer_offload_fraction: 1.0
+      use_precision_aware_optimizer: true
+      overlap_cpu_optimizer_d2h_h2d: true
+      bounded_cpu_grad_staging: true
+      bf16: true
+      save_only_model: false
+      ckpt_format: torch_dist
+      additional_configs:
+        perform_initialization: false
+        gradient_accumulation_fusion: false
+        recompute_granularity: full
+        recompute_method: uniform
+        recompute_num_layers: 1
+        checkpoint_cpu_offload: true
+        vocab_loss_chunk_size: 256
+        qsa_indexer_kl_coef: 0.01
+  use_sequence_packing: false
+  use_remove_padding: false
+  device_mapping: list(range(0,${oc.decode:${oc.env:ROLL_DEVICE_COUNT,8}}))
+  infer_batch_size: 1
