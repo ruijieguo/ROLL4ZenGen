@@ -1,8 +1,6 @@
-import importlib.metadata
 import math
 import os
 import random
-import subprocess
 from collections import defaultdict
 from contextlib import contextmanager, nullcontext
 from functools import partial
@@ -61,7 +59,12 @@ from roll.datasets.collator import collate_fn_to_dict_list
 from roll.distributed.executor.worker import Worker
 from roll.distributed.scheduler.protocol import DataProto
 from roll.distributed.strategy.strategy import InferenceStrategy, TrainStrategy
-from roll.models.model_providers import default_processor_provider, default_tokenizer_provider, freeze_except_mtp
+from roll.models.model_providers import (
+    actual_adapter_layout,
+    default_processor_provider,
+    default_tokenizer_provider,
+    freeze_except_mtp,
+)
 from roll.platforms import current_platform
 from roll.third_party.megatron.compile_warmup import compile_warmup_pipeline_stages
 from roll.third_party.megatron.model_update import MegatronWeightUpdater
@@ -87,10 +90,8 @@ from roll.third_party.megatron.tensor_parallel import vocab_parallel_entropy
 from roll.third_party.megatron.util import unwrap_model
 from roll.utils.adapter_init import (
     AdapterInitError,
-    _compute_file_sha256,
     _compute_tensor_digest,
     agree_on_errors,
-    build_adapter_layout,
     read_init_receipt,
     write_init_receipt,
     write_layout,
@@ -141,166 +142,6 @@ def _to_megatron_include(include):
 
 _ADAPTER_INIT_STATE_ATTR = "_adapter_init_state"
 """Attribute the model provider sets after a successful adapter load (R2)."""
-
-_TOKENIZER_FILE_NAMES = (
-    "tokenizer.json",
-    "tokenizer_config.json",
-    "vocab.json",
-    "merges.txt",
-    "special_tokens_map.json",
-    "added_tokens.json",
-    "chat_template.jinja",
-)
-
-_HYPERCONNECTION_TARGETS = ("input_mix_weight_down", "input_mix_weight_up", "block_inject_weight")
-
-_ROLL_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-
-
-def _resolve_roll_commit() -> str:
-    """Identify the ROLL checkout this process runs from (``ROLL_COMMIT`` first)."""
-    value = os.environ.get("ROLL_COMMIT")
-    if value and value.strip():
-        return value.strip()
-    try:
-        completed = subprocess.run(
-            ["git", "-C", _ROLL_ROOT, "rev-parse", "HEAD"], capture_output=True, text=True, timeout=10
-        )
-    except (OSError, subprocess.SubprocessError):
-        return "unknown"
-    return completed.stdout.strip() if completed.returncode == 0 and completed.stdout.strip() else "unknown"
-
-
-def _resolve_mcore_adapter_version() -> str:
-    """Version of the mcore_adapter build in use, falling back to its pyproject."""
-    for distribution in ("mcore-adapter", "mcore_adapter"):
-        try:
-            return importlib.metadata.version(distribution)
-        except importlib.metadata.PackageNotFoundError:
-            continue
-    pyproject = os.path.join(_ROLL_ROOT, "mcore_adapter", "pyproject.toml")
-    try:
-        with open(pyproject, "r", encoding="utf-8") as stream:
-            for line in stream:
-                if line.startswith("version"):
-                    return line.split("=", 1)[1].strip().strip('"').strip("'")
-    except OSError:
-        pass
-    return "unknown"
-
-
-def _hash_present_files(directory: str, names: Sequence[str]) -> Dict[str, str]:
-    """Map each named file that exists under ``directory`` to its sha256."""
-    digests = {}
-    for name in names:
-        path = os.path.join(directory, name)
-        if os.path.isfile(path):
-            digests[name] = _compute_file_sha256(path)
-    return digests
-
-
-def _even_layer_ranges(num_layers: int, pipeline_parallel_size: int) -> List[List[int]]:
-    """Inclusive ``[first, last]`` layer range per pipeline stage, in stage order."""
-    if pipeline_parallel_size < 1:
-        raise AdapterInitError(f"pipeline_parallel_size must be positive, got {pipeline_parallel_size}")
-    if num_layers % pipeline_parallel_size != 0:
-        raise AdapterInitError(
-            f"num_layers {num_layers} is not divisible by pipeline_parallel_size {pipeline_parallel_size}"
-        )
-    per_stage = num_layers // pipeline_parallel_size
-    return [[stage * per_stage, (stage + 1) * per_stage - 1] for stage in range(pipeline_parallel_size)]
-
-
-def _expert_rank_ranges(expert_parallel_size: int, experts_per_rank: int) -> Dict[int, List[int]]:
-    """Inclusive expert index range held by every expert-parallel rank."""
-    if experts_per_rank <= 0 or expert_parallel_size <= 0:
-        return {}
-    return {rank: [rank * experts_per_rank, (rank + 1) * experts_per_rank - 1] for rank in range(expert_parallel_size)}
-
-
-def _model_chunks(model: Any) -> List[Any]:
-    """Accept a ``VirtualModels``-like wrapper or a plain sequence of model chunks."""
-    chunks = getattr(model, "models", None)
-    if isinstance(chunks, (list, tuple)):
-        return list(chunks)
-    if isinstance(model, (list, tuple)):
-        return list(model)
-    return [model]
-
-
-def _effective_target_modules(chunks: Sequence[Any]) -> List[str]:
-    """Names of the module kinds that actually carry a LoRA adapter.
-
-    ``model_args.lora_target`` may be a regex, so the effective list comes from
-    the built model. Numeric path components are dropped and only the trailing
-    two segments are kept, which makes the list independent of which pipeline
-    stage a layer landed on.
-    """
-    names = set()
-    for chunk in chunks:
-        for name, module in chunk.named_modules():
-            if not getattr(module, "lora_A", None):
-                continue
-            parts = [part for part in name.split(".") if part and not part.isdigit()]
-            names.add(".".join(parts[-2:]) if len(parts) >= 2 else name)
-    return sorted(names)
-
-
-def actual_adapter_layout(config, model, model_args) -> Dict[str, Any]:
-    """Describe this process's resolved build as an ``adapter_layout.json`` payload.
-
-    Shared by the checkpoint writer (this file) and the adapter-init loader
-    (``roll.models.model_providers``, R2), so the manifest a run writes and the
-    manifest a later run compares against come from one implementation.
-
-    ``model`` is either the ``VirtualModels`` wrapper or a sequence of model
-    chunks. Parallel sizes come from the initialized Megatron process group,
-    PEFT fields from ``model_args``, and file identities from disk.
-    ``base_weights_digest`` is taken verbatim from ``model_args`` (``None``
-    records ``null``); it is never computed here because hashing the base takes
-    minutes per rank.
-    """
-    from megatron.core import mpu
-
-    base_dir = model_args.model_name_or_path
-    if not base_dir or not os.path.isdir(base_dir):
-        raise AdapterInitError(f"base model directory for the layout is unavailable: {base_dir!r}")
-    base_config = os.path.join(base_dir, "config.json")
-    if not os.path.isfile(base_config):
-        raise AdapterInitError(f"base model config.json is missing: {base_config}")
-
-    chunks = _model_chunks(model)
-    target_modules = _effective_target_modules(chunks)
-    hyperconnection_targets = [
-        name for name in target_modules if name.rsplit(".", 1)[-1] in _HYPERCONNECTION_TARGETS
-    ]
-
-    expert_parallel_size = mpu.get_expert_model_parallel_world_size()
-    num_experts = getattr(config, "num_moe_experts", None) or 0
-    experts_per_rank = num_experts // expert_parallel_size if expert_parallel_size else 0
-    pipeline_parallel_size = mpu.get_pipeline_model_parallel_world_size()
-
-    return build_adapter_layout(
-        roll_commit=_resolve_roll_commit(),
-        mcore_adapter_version=_resolve_mcore_adapter_version(),
-        base_config_sha256=_compute_file_sha256(base_config),
-        base_weights_digest=getattr(model_args, "base_weights_digest", None),
-        tokenizer_files=_hash_present_files(base_dir, _TOKENIZER_FILE_NAMES),
-        tensor_parallel_size=mpu.get_tensor_model_parallel_world_size(),
-        pipeline_parallel_size=pipeline_parallel_size,
-        pipeline_layer_ranges=_even_layer_ranges(config.num_layers, pipeline_parallel_size),
-        context_parallel_size=mpu.get_context_parallel_world_size(),
-        expert_parallel_size=expert_parallel_size,
-        expert_tensor_parallel_size=mpu.get_expert_tensor_parallel_world_size(),
-        experts_per_rank=experts_per_rank,
-        rank_expert_ranges=_expert_rank_ranges(expert_parallel_size, experts_per_rank),
-        lora_rank=model_args.lora_rank,
-        lora_alpha=model_args.lora_alpha,
-        lora_dropout=model_args.lora_dropout,
-        target_modules=target_modules,
-        hyperconnection_targets=hyperconnection_targets,
-    )
-
 
 def _optimizer_master_pairs(optimizer: Any) -> Dict[int, torch.Tensor]:
     """Map ``id(model parameter)`` to that parameter's fp32 optimizer master copy.
@@ -2171,11 +2012,15 @@ class MegatronTrainStrategy(MegatronInferStrategy, TrainStrategy):
     def _write_adapter_layout(self, save_dir: str) -> str:
         """Write ``adapter_layout.json`` beside the saved adapter and return its digest.
 
-        Values come from :func:`actual_adapter_layout`, the same function the
-        loader uses, so a checkpoint this run writes can initialize a later run
-        with the same build.
+        Values come from ``model_providers.actual_adapter_layout``, the same
+        function the loader compares against, so a checkpoint this run writes
+        can initialize a later run with the same build.
         """
-        layout = actual_adapter_layout(self.model.config, self.models_unwrapped, self.worker_config.model_args)
+        # The unwrapped PeftModel, not the DDP wrapper: the loader builds the
+        # same manifest from the same object, so module paths match exactly.
+        layout = actual_adapter_layout(
+            self.model.config, self.models_unwrapped[0], self.worker_config.model_args
+        )
         path = os.path.join(save_dir, "adapter_layout.json")
         digest = write_layout(path, layout)
         logger.info(f"adapter layout manifest: {path} (digest {digest})")
