@@ -19,9 +19,14 @@ from roll.utils.adapter_init import (
     _compute_file_sha256,
     _compute_state_digest,
     _compute_tensor_digest,
+    build_adapter_layout,
     compare_adapter_states,
+    compare_layouts,
+    layout_digest,
     read_init_receipt,
+    read_layout,
     write_init_receipt,
+    write_layout,
 )
 
 
@@ -188,3 +193,107 @@ def test_read_receipt_rejects_other_schema(tmp_path):
     with pytest.raises(AdapterInitError) as caught:
         read_init_receipt(path)
     assert "schema" in str(caught.value)
+
+
+# --- layout ----------------------------------------------------------------
+
+
+def _layout(**overrides):
+    arguments = dict(
+        roll_commit="0" * 40,
+        mcore_adapter_version="0.1.0",
+        base_config_sha256="1" * 64,
+        base_weights_digest="2" * 64,
+        tokenizer_files={"tokenizer.json": "3" * 64, "vocab.json": "4" * 64},
+        tensor_parallel_size=1,
+        pipeline_parallel_size=2,
+        pipeline_layer_ranges=[[0, 11], [12, 23]],
+        context_parallel_size=1,
+        expert_parallel_size=8,
+        expert_tensor_parallel_size=1,
+        experts_per_rank=16,
+        rank_expert_ranges={0: [0, 15], 1: [16, 31]},
+        lora_rank=64,
+        lora_alpha=128,
+        lora_dropout=0.05,
+        target_modules=["self_attn.q_proj", "self_attn.v_proj"],
+        hyperconnection_targets=["input_mix_weight_down", "input_mix_weight_up"],
+    )
+    arguments.update(overrides)
+    return build_adapter_layout(**arguments)
+
+
+def test_layout_records_every_designed_field():
+    layout = _layout()
+    assert layout["schema"] == "roll_adapter_layout.v1"
+    assert layout["build"] == {"roll_commit": "0" * 40, "mcore_adapter_version": "0.1.0"}
+    assert layout["base"]["config_sha256"] == "1" * 64
+    assert layout["tokenizer"]["files"]["vocab.json"] == "4" * 64
+    parallel = layout["parallel"]
+    assert (parallel["tp"], parallel["pp"], parallel["cp"], parallel["ep"]) == (1, 2, 1, 8)
+    assert parallel["pipeline_layer_ranges"] == [[0, 11], [12, 23]]
+    assert parallel["rank_expert_ranges"] == {"0": [0, 15], "1": [16, 31]}
+    peft = layout["peft"]
+    assert (peft["lora_rank"], peft["lora_alpha"], peft["dropout"]) == (64, 128, 0.05)
+    assert peft["target_modules_digest"] == _canonical_json_digest(["self_attn.q_proj", "self_attn.v_proj"])
+    assert peft["hyperconnection_targets"] == ["input_mix_weight_down", "input_mix_weight_up"]
+
+
+def test_layout_accepts_missing_base_weights_digest():
+    layout = _layout(base_weights_digest=None)
+    assert layout["base"]["weights_digest"] is None
+
+
+def test_layout_rejects_inconsistent_stage_count():
+    with pytest.raises(AdapterInitError) as caught:
+        _layout(pipeline_layer_ranges=[[0, 11]])
+    assert "pipeline_parallel_size" in str(caught.value)
+
+
+def test_layout_digest_ignores_key_order_and_round_trips(tmp_path):
+    first = _layout()
+    second = json.loads(json.dumps(first, sort_keys=True))
+    assert layout_digest(first) == layout_digest(second)
+    assert write_layout(tmp_path / "adapter_layout.json", first) == layout_digest(first)
+    assert read_layout(tmp_path / "adapter_layout.json") == first
+
+
+def test_layout_read_names_path_when_absent(tmp_path):
+    with pytest.raises(AdapterInitError) as caught:
+        read_layout(tmp_path / "adapter_layout.json")
+    assert str(caught.value).endswith("adapter_layout.json")
+
+
+def test_compare_layouts_is_empty_for_equal_layouts():
+    assert compare_layouts(_layout(), _layout()) == []
+
+
+def test_compare_layouts_names_nested_paths():
+    actual = _layout(
+        lora_rank=32,
+        pipeline_layer_ranges=[[0, 11], [12, 25]],
+        tokenizer_files={"tokenizer.json": "3" * 64},
+        rank_expert_ranges={0: [0, 15], 1: [16, 31], 2: [32, 47]},
+    )
+    assert compare_layouts(_layout(), actual) == [
+        "parallel.pipeline_layer_ranges[1][1]",
+        "parallel.rank_expert_ranges[2]",
+        "peft.lora_rank",
+        "tokenizer.files.vocab.json",
+    ]
+
+
+def test_compare_layouts_skips_base_weights_digest_when_either_is_null():
+    missing = _layout(base_weights_digest=None)
+    assert compare_layouts(_layout(), missing) == []
+    assert compare_layouts(missing, _layout()) == []
+    # With both present it is compared again.
+    assert compare_layouts(_layout(), _layout(base_weights_digest="9" * 64)) == ["base.weights_digest"]
+
+
+def test_compare_layouts_reports_type_changes_and_extra_keys():
+    actual = _layout()
+    actual["build"]["extra"] = "x"
+    actual["peft"]["lora_rank"] = "64"
+    assert compare_layouts(_layout(), actual) == ["build.extra", "peft.lora_rank"]
+

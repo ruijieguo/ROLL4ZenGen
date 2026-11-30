@@ -339,3 +339,269 @@ def read_init_receipt(path: PathLike) -> Dict[str, Any]:
         payload["optimizer_masters"],
         payload["vllm_admission"],
     )
+
+
+# ---------------------------------------------------------------------------
+# Layout manifest
+# ---------------------------------------------------------------------------
+
+_LAYOUT_TOP_KEYS = ("schema", "build", "base", "tokenizer", "parallel", "peft")
+_LAYOUT_WEIGHTS_DIGEST_PATH = "base.weights_digest"
+
+
+def _check_positive_int(field: str, value: Any) -> int:
+    if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+        raise AdapterInitError(f"{field} must be a positive int")
+    return value
+
+
+def _check_int_range(field: str, value: Any) -> List[int]:
+    if not isinstance(value, Sequence) or isinstance(value, (str, bytes)) or len(value) != 2:
+        raise AdapterInitError(f"{field} must be a [start, end] pair")
+    start, end = value
+    if not all(isinstance(item, int) and not isinstance(item, bool) for item in (start, end)):
+        raise AdapterInitError(f"{field} must hold ints")
+    if start > end:
+        raise AdapterInitError(f"{field} has start {start} after end {end}")
+    return [start, end]
+
+
+def _check_str_map(field: str, value: Any) -> Dict[str, str]:
+    if not isinstance(value, Mapping):
+        raise AdapterInitError(f"{field} must be a mapping")
+    normalized = {}
+    for name, digest in value.items():
+        if not isinstance(name, str) or not name:
+            raise AdapterInitError(f"{field} has a non-string name")
+        normalized[name] = _check_text(f"{field}[{name}]", digest)
+    return dict(sorted(normalized.items()))
+
+
+def _check_names(field: str, value: Any) -> List[str]:
+    if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
+        raise AdapterInitError(f"{field} must be a sequence of module names")
+    names = [_check_text(field, name) for name in value]
+    if len(set(names)) != len(names):
+        raise AdapterInitError(f"{field} repeats a module name")
+    return sorted(names)
+
+
+def build_adapter_layout(
+    *,
+    roll_commit: str,
+    mcore_adapter_version: str,
+    base_config_sha256: str,
+    base_weights_digest: Optional[str],
+    tokenizer_files: Mapping[str, str],
+    tensor_parallel_size: int,
+    pipeline_parallel_size: int,
+    pipeline_layer_ranges: Sequence[Sequence[int]],
+    context_parallel_size: int,
+    expert_parallel_size: int,
+    expert_tensor_parallel_size: int,
+    experts_per_rank: int,
+    rank_expert_ranges: Mapping[Any, Sequence[int]],
+    lora_rank: int,
+    lora_alpha: int,
+    lora_dropout: float,
+    target_modules: Sequence[str],
+    hyperconnection_targets: Sequence[str],
+) -> Dict[str, Any]:
+    """Assemble the ``adapter_layout.json`` payload from resolved build values.
+
+    Every input comes from the caller's resolved build: this function does not
+    look anything up in Megatron, the filesystem, or git. ``base_config_sha256``
+    is the hash of the base model's ``config.json``; ``base_weights_digest`` is
+    the digest of the base weight shards and may be ``None`` when the caller was
+    not given one (it is then recorded as ``null`` and skipped by
+    :func:`compare_layouts`). ``tokenizer_files`` maps tokenizer file names to
+    their sha256. ``pipeline_layer_ranges`` is one ``[first, last]`` inclusive
+    layer pair per pipeline stage, in stage order. ``rank_expert_ranges`` maps a
+    rank to its inclusive ``[first, last]`` expert range; keys are normalized to
+    strings because JSON object keys are strings. ``target_modules`` is the
+    effective target module list; its digest is stored next to the sorted list
+    so a mismatch can name the module that differs.
+    """
+    pp = _check_positive_int("pipeline_parallel_size", pipeline_parallel_size)
+    ranges = []
+    if isinstance(pipeline_layer_ranges, (str, bytes)) or not isinstance(pipeline_layer_ranges, Sequence):
+        raise AdapterInitError("pipeline_layer_ranges must be a sequence of [start, end] pairs")
+    for index, pair in enumerate(pipeline_layer_ranges):
+        ranges.append(_check_int_range(f"pipeline_layer_ranges[{index}]", pair))
+    if len(ranges) != pp:
+        raise AdapterInitError(
+            f"pipeline_layer_ranges has {len(ranges)} stages, pipeline_parallel_size is {pp}"
+        )
+    expert_ranges: Dict[str, List[int]] = {}
+    if not isinstance(rank_expert_ranges, Mapping):
+        raise AdapterInitError("rank_expert_ranges must be a mapping")
+    for rank, pair in rank_expert_ranges.items():
+        if not isinstance(rank, int) or isinstance(rank, bool) or rank < 0:
+            raise AdapterInitError(f"rank_expert_ranges has a bad rank key {rank!r}")
+        key = str(rank)
+        if key in expert_ranges:
+            raise AdapterInitError(f"rank_expert_ranges repeats rank {rank}")
+        expert_ranges[key] = _check_int_range(f"rank_expert_ranges[{rank}]", pair)
+    expert_ranges = dict(sorted(expert_ranges.items(), key=lambda item: int(item[0])))
+    dropout = float(lora_dropout)
+    if not 0.0 <= dropout < 1.0:
+        raise AdapterInitError(f"lora_dropout must be in [0, 1), got {lora_dropout!r}")
+    modules = _check_names("target_modules", target_modules)
+    hyper = _check_names("hyperconnection_targets", hyperconnection_targets)
+    experts = experts_per_rank
+    if not isinstance(experts, int) or isinstance(experts, bool) or experts < 0:
+        raise AdapterInitError("experts_per_rank must be a non-negative int")
+    return {
+        "schema": LAYOUT_SCHEMA,
+        "build": {
+            "roll_commit": _check_text("roll_commit", roll_commit),
+            "mcore_adapter_version": _check_text("mcore_adapter_version", mcore_adapter_version),
+        },
+        "base": {
+            "config_sha256": _check_text("base_config_sha256", base_config_sha256),
+            "weights_digest": _optional_text("base_weights_digest", base_weights_digest),
+        },
+        "tokenizer": {"files": _check_str_map("tokenizer_files", tokenizer_files)},
+        "parallel": {
+            "tp": _check_positive_int("tensor_parallel_size", tensor_parallel_size),
+            "pp": pp,
+            "pipeline_layer_ranges": ranges,
+            "cp": _check_positive_int("context_parallel_size", context_parallel_size),
+            "ep": _check_positive_int("expert_parallel_size", expert_parallel_size),
+            "expert_tp": _check_positive_int("expert_tensor_parallel_size", expert_tensor_parallel_size),
+            "experts_per_rank": experts,
+            "rank_expert_ranges": expert_ranges,
+        },
+        "peft": {
+            "lora_rank": _check_positive_int("lora_rank", lora_rank),
+            "lora_alpha": _check_positive_int("lora_alpha", lora_alpha),
+            "dropout": dropout,
+            "target_modules": modules,
+            "target_modules_digest": _canonical_json_digest(modules),
+            "hyperconnection_targets": hyper,
+        },
+    }
+
+
+def layout_digest(layout: Mapping[str, Any]) -> str:
+    """Canonical digest of a layout, recorded in the receipt.
+
+    Key order and formatting do not matter; this is the value written to
+    ``init_receipt.json`` as ``layout_manifest_sha256``.
+    """
+    return _canonical_json_digest(layout)
+
+
+def write_layout(path: PathLike, layout: Mapping[str, Any]) -> str:
+    """Write ``adapter_layout.json`` atomically and return :func:`layout_digest`."""
+    payload = dict(layout)
+    target = os.fspath(path)
+    if isinstance(target, bytes):
+        raise AdapterInitError("layout path must be a str path, not bytes")
+    missing = [key for key in _LAYOUT_TOP_KEYS if key not in payload]
+    if missing:
+        raise AdapterInitError(f"layout is missing keys: {missing}")
+    if payload["schema"] != LAYOUT_SCHEMA:
+        raise AdapterInitError(f"layout has schema {payload['schema']!r}, expected {LAYOUT_SCHEMA!r}")
+    directory = os.path.dirname(os.path.abspath(target))
+    try:
+        os.makedirs(directory, exist_ok=True)
+        handle, temporary = tempfile.mkstemp(prefix=".adapter_layout-", suffix=".tmp", dir=directory)
+    except OSError as exc:
+        raise AdapterInitError(f"cannot write layout {target}: {exc.strerror or type(exc).__name__}") from None
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+            json.dump(payload, stream, indent=2, ensure_ascii=False, sort_keys=True)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, target)
+    except OSError as exc:
+        raise AdapterInitError(f"cannot write layout {target}: {exc.strerror or type(exc).__name__}") from None
+    finally:
+        if os.path.exists(temporary):
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+    return layout_digest(payload)
+
+
+def read_layout(path: PathLike) -> Dict[str, Any]:
+    """Read ``adapter_layout.json``; like :func:`read_init_receipt`, name only the path on IO errors."""
+    target = os.fspath(path)
+    try:
+        with open(target, "r", encoding="utf-8") as stream:
+            payload = json.load(stream)
+    except (OSError, ValueError):
+        raise AdapterInitError(f"cannot read adapter layout: {target}") from None
+    if not isinstance(payload, Mapping):
+        raise AdapterInitError(f"adapter layout {target} is not a JSON object")
+    missing = [key for key in _LAYOUT_TOP_KEYS if key not in payload]
+    if missing:
+        raise AdapterInitError(f"adapter layout {target} is missing keys: {missing}")
+    if payload["schema"] != LAYOUT_SCHEMA:
+        raise AdapterInitError(
+            f"adapter layout {target} has schema {payload['schema']!r}, expected {LAYOUT_SCHEMA!r}"
+        )
+    return dict(payload)
+
+
+def _join_path(prefix: str, key: Any) -> str:
+    if isinstance(key, int) and not isinstance(key, bool):
+        return f"{prefix}[{key}]"
+    # JSON object keys are strings, so the rank-keyed expert map holds "0", "1".
+    # Render those as indexes too, so a rank path reads like a list path.
+    if isinstance(key, str) and key.isdigit() and prefix:
+        return f"{prefix}[{key}]"
+    return f"{prefix}.{key}" if prefix else str(key)
+
+
+def _walk_layout(expected: Any, actual: Any, path: str, differences: List[str]) -> None:
+    if (path == _LAYOUT_WEIGHTS_DIGEST_PATH or path.endswith("." + _LAYOUT_WEIGHTS_DIGEST_PATH)) and (
+        expected is None or actual is None
+    ):
+        # The base weight digest is optional: a caller that was not given one
+        # records null, and comparing null against a real digest is noise.
+        return
+    if isinstance(expected, Mapping) and isinstance(actual, Mapping):
+        for key in sorted(set(expected) | set(actual), key=str):
+            child = _join_path(path, key)
+            if key not in expected or key not in actual:
+                differences.append(child)
+            else:
+                _walk_layout(expected[key], actual[key], child, differences)
+        return
+    if isinstance(expected, list) and isinstance(actual, list):
+        for index in range(max(len(expected), len(actual))):
+            child = _join_path(path, index)
+            if index >= len(expected) or index >= len(actual):
+                differences.append(child)
+            else:
+                _walk_layout(expected[index], actual[index], child, differences)
+        return
+    if type(expected) is not type(actual) and not (
+        isinstance(expected, (int, float)) and isinstance(actual, (int, float))
+        and not isinstance(expected, bool) and not isinstance(actual, bool)
+    ):
+        differences.append(path)
+        return
+    if expected != actual:
+        differences.append(path)
+
+
+def compare_layouts(expected: Mapping[str, Any], actual: Mapping[str, Any]) -> List[str]:
+    """Return the field paths where two layouts disagree.
+
+    Paths use dots for object keys and brackets for list indexes, e.g.
+    ``parallel.rank_expert_ranges[3]`` or ``peft.lora_rank``. A key present on
+    one side only is reported at its own path. ``base.weights_digest`` is
+    skipped whenever either side has ``null`` there, per the design ruling that
+    the base digest is supplied by the caller and may be absent. The result is
+    sorted so callers can print it deterministically; an empty list means the
+    layouts match.
+    """
+    differences: List[str] = []
+    _walk_layout(dict(expected), dict(actual), "", differences)
+    return sorted(differences)
+
