@@ -517,6 +517,18 @@ class RLVRPipeline(BasePipeline):
 
     @torch.no_grad()
     def run(self):
+        # The vLLM admission check runs on the first generation, so an adapter
+        # failure that only the inference side can see surfaces inside the
+        # rollout ``ray.get`` below, not during ``initialize``. Unwrap every
+        # ``ray.get`` in the step loop the same way the init path does, so the
+        # GRPO driver can still map it to its dedicated exit code. Other
+        # failures keep their own type and traceback.
+        try:
+            self._run_steps()
+        except Exception as error:
+            raise_unwrapped_adapter_init_error(error)
+
+    def _run_steps(self):
         if self.resume_from_checkpoint:
             rng_directory = os.path.join(self.resume_from_checkpoint, "pipeline")
             rng_file = os.path.join(rng_directory, "rng_state_pipeline.pth")

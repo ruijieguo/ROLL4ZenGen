@@ -666,17 +666,20 @@ def inspect_checkpoint(checkpoint, contract):
 def apply_init_arguments(cfg, args, work):
     """Write the adapter-initialization arguments into ``sft_train.model_args``.
 
-    ``cfg`` is the OmegaConf config before resolution. The receipt path always
-    resolves to a concrete location (``OUTPUT_DIR/init_receipt.json`` by
-    default) so a later reader finds it without being told; a run that starts
-    from the base weights leaves ``adapter_name_or_path`` as ``None`` and writes
-    no receipt.
+    ``cfg`` is the OmegaConf config before resolution. A run that starts from
+    the base weights leaves ``adapter_name_or_path`` as ``None`` and writes
+    neither a receipt path nor a base digest, so its resolved config stays
+    identical to a run that never had these options. When ``--init-adapter`` is
+    given, the receipt path resolves to a concrete location
+    (``OUTPUT_DIR/init_receipt.json`` by default) so a later reader finds it
+    without being told.
     """
     cfg.sft_train.model_args.adapter_name_or_path = (
         str(args.init_adapter.resolve()) if args.init_adapter else None)
-    cfg.sft_train.model_args.init_receipt_path = str(
-        args.init_receipt.resolve() if args.init_receipt else work / "init_receipt.json")
-    cfg.sft_train.model_args.base_weights_digest = args.base_weights_digest
+    if args.init_adapter:
+        cfg.sft_train.model_args.init_receipt_path = str(
+            args.init_receipt.resolve() if args.init_receipt else work / "init_receipt.json")
+        cfg.sft_train.model_args.base_weights_digest = args.base_weights_digest
 
 
 def build_parser():
