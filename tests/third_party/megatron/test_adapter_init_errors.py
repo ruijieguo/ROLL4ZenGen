@@ -150,11 +150,30 @@ def test_apply_init_arguments_writes_model_args(tmp_path):
     assert model_args.base_weights_digest == "d" * 64
 
 
-def test_apply_init_arguments_honours_explicit_receipt(tmp_path):
+def test_apply_init_arguments_writes_the_receipt_path_for_an_init_run(tmp_path):
+    """An init run writes both the adapter path and where its receipt goes.
+
+    A base run must not gain these keys at all (see the test below): its resolved
+    config has to stay byte-identical to what it was before init support existed.
+    """
+    adapter = tmp_path / "inits" / "abcd1234"
+    adapter.mkdir(parents=True)
     cfg = SimpleNamespace(sft_train=SimpleNamespace(model_args=SimpleNamespace()))
-    args = _parse(["--init-receipt", str(tmp_path / "custom" / "receipt.json")])
+    args = _parse(["--init-adapter", str(adapter),
+                   "--init-receipt", str(tmp_path / "custom" / "receipt.json")])
     _RUNNER.apply_init_arguments(cfg, args, tmp_path)
     model_args = cfg.sft_train.model_args
-    assert model_args.adapter_name_or_path is None
+    assert model_args.adapter_name_or_path == str(adapter.resolve())
     assert model_args.init_receipt_path == str((tmp_path / "custom" / "receipt.json").resolve())
     assert model_args.base_weights_digest is None
+
+
+def test_apply_init_arguments_leaves_a_base_run_untouched(tmp_path):
+    """Ruling 10: no init flags means no new keys, so a base run's config identity holds."""
+    cfg = SimpleNamespace(sft_train=SimpleNamespace(model_args=SimpleNamespace()))
+    args = _parse([])
+    _RUNNER.apply_init_arguments(cfg, args, tmp_path)
+    model_args = cfg.sft_train.model_args
+    assert not hasattr(model_args, "init_receipt_path")
+    assert not hasattr(model_args, "base_weights_digest")
+    assert model_args.adapter_name_or_path is None
