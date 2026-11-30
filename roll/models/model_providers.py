@@ -1,12 +1,12 @@
 import inspect
 import os
+import subprocess
 import threading
-from types import SimpleNamespace
-from typing import Any, List, Optional
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
-from peft import LoraConfig, TaskType, get_peft_model
+from peft import LoraConfig, TaskType, get_peft_model, get_peft_model_state_dict
 from transformers import (
     AutoConfig,
     AutoModelForCausalLM,
@@ -22,6 +22,18 @@ from transformers.modeling_utils import is_fsdp_enabled
 
 from roll.configs import ModelArguments
 from roll.platforms import current_platform
+from roll.utils.adapter_init import (
+    AdapterInitError,
+    _compute_file_sha256,
+    _compute_state_digest,
+    agree_on_errors,
+    build_adapter_layout,
+    compare_adapter_states,
+    compare_layouts,
+    layout_digest,
+    read_layout,
+    write_init_receipt,
+)
 from roll.utils.checkpoint_manager import download_model, file_lock_context
 from roll.utils.logging import get_logger
 from roll.utils.packages import is_transformers_version_greater_than
@@ -37,8 +49,14 @@ try:
         set_linear_is_expert,
     )
     from mcore_adapter.models import AutoModel
-except Exception as e:
+except Exception:
     mca_TrainingArguments = None
+
+
+try:
+    from megatron.core import mpu
+except Exception:
+    mpu = None
 
 
 logger = get_logger()
@@ -228,6 +246,430 @@ def setup_lora_training(
             model, LoraConfig(**lora_config), autocast_adapter_dtype=model_args.autocast_adapter_dtype
         )
     return model
+
+
+# ---------------------------------------------------------------------------
+# Adapter initialization from an existing LoRA checkpoint (the ``init`` mode)
+#
+# ``setup_lora_training`` only ever builds a randomly initialized adapter. The
+# ``init`` start mode (P3) instead copies the LoRA tensors of a previous run
+# into that fresh adapter, then lets Megatron build the optimizer from the
+# loaded parameters. Everything in this section is process-local: the receipts
+# and layout manifests themselves live in ``roll.utils.adapter_init``.
+# ---------------------------------------------------------------------------
+
+_TOKENIZER_FILE_NAMES = (
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "vocab.json",
+    "merges.txt",
+    "special_tokens_map.json",
+    "added_tokens.json",
+    "chat_template.jinja",
+)
+
+_HYPERCONNECTION_TARGETS = ("input_mix_weight_down", "input_mix_weight_up", "block_inject_weight")
+
+# Name of the attribute set on the model object after a successful load. The
+# strategy (megatron_strategy) reads it once the optimizer exists to check the
+# fp32 master copies and to complete the receipt with ``optimizer_masters``.
+ADAPTER_INIT_STATE_ATTR = "_adapter_init_state"
+
+
+def _load_checkpoint_state(checkpoint_dir: str) -> Mapping[str, Any]:
+    """Read this rank's shard of an adapter checkpoint.
+
+    Factored out so the load orchestration can be exercised on CPU, where
+    megatron's checkpoint reader is not installed.
+    """
+    from mcore_adapter.checkpointing import load_state_dict_from_checkpoint
+
+    return load_state_dict_from_checkpoint(checkpoint_dir)
+
+
+def _resolve_roll_commit() -> str:
+    """Identify the ROLL checkout this process runs from.
+
+    ``ROLL_COMMIT`` wins when the deployment tells us; otherwise ask git. Both
+    the save side (strategy) and this load side call this same function, so the
+    two layouts agree even when the value falls back to ``"unknown"``.
+    """
+    value = os.environ.get("ROLL_COMMIT")
+    if value and value.strip():
+        return value.strip()
+    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    try:
+        completed = subprocess.run(
+            ["git", "-C", repo_root, "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+    if completed.returncode == 0 and completed.stdout.strip():
+        return completed.stdout.strip()
+    return "unknown"
+
+
+def _resolve_mcore_adapter_version() -> str:
+    """Version string of the mcore_adapter build in use, or ``"unknown"``."""
+    from importlib import metadata
+
+    for distribution in ("mcore-adapter", "mcore_adapter"):
+        try:
+            return metadata.version(distribution)
+        except metadata.PackageNotFoundError:
+            continue
+    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    pyproject = os.path.join(repo_root, "mcore_adapter", "pyproject.toml")
+    try:
+        with open(pyproject, "r", encoding="utf-8") as stream:
+            for line in stream:
+                if line.startswith("version"):
+                    return line.split("=", 1)[1].strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return "unknown"
+
+
+def _hash_present_files(directory: str, names: Sequence[str]) -> Dict[str, str]:
+    """Map each named file that exists under ``directory`` to its sha256."""
+    digests = {}
+    for name in names:
+        path = os.path.join(directory, name)
+        if os.path.isfile(path):
+            digests[name] = _compute_file_sha256(path)
+    return digests
+
+
+def _even_layer_ranges(num_layers: int, pipeline_parallel_size: int) -> List[List[int]]:
+    """Split ``num_layers`` transformer layers into one inclusive range per stage.
+
+    Megatron requires an even split when no explicit pipeline layout is given,
+    and every stage sees its own index range. Ranges are over the global layer
+    index, so every rank computes the same list.
+    """
+    if pipeline_parallel_size < 1:
+        raise AdapterInitError(f"pipeline_parallel_size must be positive, got {pipeline_parallel_size}")
+    if num_layers % pipeline_parallel_size != 0:
+        raise AdapterInitError(
+            f"num_layers {num_layers} is not divisible by pipeline_parallel_size {pipeline_parallel_size}"
+        )
+    per_stage = num_layers // pipeline_parallel_size
+    return [[stage * per_stage, (stage + 1) * per_stage - 1] for stage in range(pipeline_parallel_size)]
+
+
+def _pipeline_layer_ranges(config, pipeline_parallel_size: int) -> List[List[int]]:
+    """Inclusive transformer-layer range for each pipeline stage.
+
+    An explicit ``pipeline_model_parallel_layout`` assigns decoder layers to
+    stages itself, so the ranges are read back from it; without one, Megatron
+    requires an even split.
+    """
+    layout = getattr(config, "pipeline_model_parallel_layout", None)
+    if layout is None:
+        return _even_layer_ranges(config.num_layers, pipeline_parallel_size)
+
+    # ``PipelineParallelLayerLayout`` keeps one list of LayerType per stage and
+    # vpp rank; only the decoder layers carry a layer index, and stages are in
+    # pipeline order, so a running count gives each stage its global range.
+    rows = getattr(layout, "layout", None) or []
+    if len(rows) != pipeline_parallel_size:
+        raise AdapterInitError(
+            f"pipeline layout has {len(rows)} stages, pipeline_parallel_size is {pipeline_parallel_size}"
+        )
+    from megatron.core.transformer.enums import LayerType
+
+    ranges = []
+    next_layer = 0
+    for stage_rows in rows:
+        count = sum(
+            1
+            for row in stage_rows
+            for layer_type in row
+            if layer_type == LayerType.decoder
+        )
+        if count == 0:
+            raise AdapterInitError(f"pipeline stage holds no decoder layers: {stage_rows}")
+        ranges.append([next_layer, next_layer + count - 1])
+        next_layer += count
+    return ranges
+
+
+def _expert_rank_ranges(expert_parallel_size: int, experts_per_rank: int) -> Dict[Any, List[int]]:
+    """Inclusive expert index range held by every expert-parallel rank."""
+    if experts_per_rank <= 0 or expert_parallel_size <= 0:
+        return {}
+    return {
+        rank: [rank * experts_per_rank, (rank + 1) * experts_per_rank - 1]
+        for rank in range(expert_parallel_size)
+    }
+
+
+def _effective_target_modules(model: "torch.nn.Module") -> List[str]:
+    """Names of the modules that actually carry a LoRA adapter.
+
+    ``model_args.lora_target`` may be a regex (the Qwen4 configs pass one), so
+    the effective list has to come from the built model rather than the
+    argument. Numeric path components are dropped and only the trailing two
+    segments are kept, which makes the list identical on every rank regardless
+    of pipeline stage placement.
+    """
+    names = set()
+    for name, module in model.named_modules():
+        adapters = getattr(module, "lora_A", None)
+        if not adapters:
+            continue
+        parts = [part for part in name.split(".") if part and not part.isdigit()]
+        names.add(".".join(parts[-2:]) if len(parts) >= 2 else name)
+    return sorted(names)
+
+
+def actual_adapter_layout(
+    config,
+    model: "torch.nn.Module",
+    model_args: "ModelArguments",
+) -> Dict[str, Any]:
+    """Describe this process's resolved build as an ``adapter_layout.json`` payload.
+
+    Every value comes from what the build actually resolved to: the parallel
+    sizes from the initialized Megatron process group, the target modules from
+    the adapters present on ``model``, the LoRA hyperparameters and the base
+    weight digest from ``model_args``, and the identities from the files on
+    disk. ``base_weights_digest`` is never computed here, because hashing the
+    full base takes minutes on every rank.
+
+    The strategy side (checkpoint save) calls this same function so that the
+    manifest it writes and the manifest a later run compares against are
+    produced by one implementation.
+    """
+    if mpu is None:
+        raise AdapterInitError("megatron parallel_state is unavailable; cannot describe the adapter layout")
+
+    base_model_dir = model_args.model_name_or_path
+    if not base_model_dir or not os.path.isdir(base_model_dir):
+        raise AdapterInitError(f"base model directory for the layout is unavailable: {base_model_dir!r}")
+    hf_config = os.path.join(base_model_dir, "config.json")
+    if not os.path.isfile(hf_config):
+        raise AdapterInitError(f"base model config.json is missing: {hf_config}")
+
+    tensor_parallel_size = mpu.get_tensor_model_parallel_world_size()
+    pipeline_parallel_size = mpu.get_pipeline_model_parallel_world_size()
+    context_parallel_size = mpu.get_context_parallel_world_size()
+    expert_parallel_size = mpu.get_expert_model_parallel_world_size()
+    expert_tensor_parallel_size = mpu.get_expert_tensor_parallel_world_size()
+
+    num_experts = getattr(config, "num_moe_experts", None) or 0
+    experts_per_rank = num_experts // expert_parallel_size if expert_parallel_size else 0
+
+    peft_model = model
+    models = getattr(model, "models", None)
+    if isinstance(models, list) and models:
+        peft_model = models[0]
+
+    target_modules = _effective_target_modules(peft_model)
+    hyperconnection_targets = [name for name in target_modules if name.rsplit(".", 1)[-1] in _HYPERCONNECTION_TARGETS]
+
+    return build_adapter_layout(
+        roll_commit=_resolve_roll_commit(),
+        mcore_adapter_version=_resolve_mcore_adapter_version(),
+        base_config_sha256=_compute_file_sha256(hf_config),
+        base_weights_digest=model_args.base_weights_digest,
+        tokenizer_files=_hash_present_files(base_model_dir, _TOKENIZER_FILE_NAMES),
+        tensor_parallel_size=tensor_parallel_size,
+        pipeline_parallel_size=pipeline_parallel_size,
+        pipeline_layer_ranges=_pipeline_layer_ranges(config, pipeline_parallel_size),
+        context_parallel_size=context_parallel_size,
+        expert_parallel_size=expert_parallel_size,
+        expert_tensor_parallel_size=expert_tensor_parallel_size,
+        experts_per_rank=experts_per_rank,
+        rank_expert_ranges=_expert_rank_ranges(expert_parallel_size, experts_per_rank),
+        lora_rank=model_args.lora_rank,
+        lora_alpha=model_args.lora_alpha,
+        lora_dropout=model_args.lora_dropout,
+        target_modules=target_modules,
+        hyperconnection_targets=hyperconnection_targets,
+    )
+
+
+def resolve_adapter_init_paths(adapter_path: str) -> Tuple[str, str, str]:
+    """Locate the manifest, the shard directory, and the package of an init adapter.
+
+    Accepted shapes, most specific first:
+
+    * ``adapter_path`` is an init package: ``<path>/default`` holds the shards
+      and ``<path>/adapter_layout.json`` the manifest;
+    * ``adapter_path`` is a bare adapter directory with the manifest beside it;
+    * ``adapter_path`` itself is the shard directory named ``default`` inside a
+      package, i.e. the ``--init-adapter <package>/default`` spelling.
+
+    Returns ``(layout_path, shard_dir, package_dir)``, where ``package_dir`` is
+    what the receipt records as ``adapter_path``. A checkpoint with no manifest
+    is an old checkpoint written before manifests existed, and it cannot be an
+    initialization source: raise naming the path instead of guessing.
+    """
+    path = os.path.abspath(os.fspath(adapter_path))
+    default_dir = os.path.join(path, "default")
+    package_layout = os.path.join(path, "adapter_layout.json")
+    if os.path.isdir(default_dir) and os.path.isfile(package_layout):
+        return package_layout, default_dir, path
+    if os.path.isfile(package_layout):
+        return package_layout, path, path
+    parent = os.path.dirname(path)
+    parent_layout = os.path.join(parent, "adapter_layout.json")
+    if os.path.basename(path) == "default" and os.path.isfile(parent_layout):
+        return parent_layout, path, parent
+    raise AdapterInitError(
+        f"adapter layout manifest is missing for {path}; checkpoints written before layout manifests "
+        f"existed cannot initialize training"
+    )
+
+
+def _single_adapter_name(peft_model: "torch.nn.Module") -> str:
+    """The one adapter name a freshly built model carries."""
+    names = list(getattr(peft_model, "peft_config", {}) or {})
+    if len(names) != 1:
+        raise AdapterInitError(f"expected exactly one adapter on the model, found {names}")
+    return names[0]
+
+
+def describe_adapter_init_failures(errors: Sequence[str], limit: int = 3) -> str:
+    """One message for the ranks that failed, naming at most ``limit`` of them.
+
+    ``errors`` is the sorted ``"rank <r>: <text>"`` list from
+    ``agree_on_errors``. Every rank that failed is counted; only the first few
+    are quoted, so a cluster-wide failure stays readable.
+    """
+    count = len(errors)
+    quoted = "; ".join(errors[:limit])
+    if count > limit:
+        return f"adapter initialization failed on {count} ranks: {quoted}; ..."
+    return f"adapter initialization failed: {quoted}"
+
+
+def _adapter_state(peft_model: "torch.nn.Module", adapter_name: str) -> Dict[str, torch.Tensor]:
+    return get_peft_model_state_dict(peft_model, peft_model.state_dict_for_save_checkpoint(), adapter_name)
+
+
+def _verify_loaded_state(
+    expected: Mapping[str, torch.Tensor], loaded: Mapping[str, torch.Tensor], limit: int = 5
+) -> None:
+    """Raise unless every expected key reads back with the same value.
+
+    The loaded state lives on the model's device while the expectation comes
+    from the checkpoint on CPU, so each pair is compared on CPU one tensor at a
+    time. Floating-point pairs are compared after widening to ``float32``:
+    ``autocast_adapter_dtype`` may hold the adapter in a wider dtype than the
+    checkpoint, which is a lossless widening, while an actual value change still
+    differs.
+    """
+    mismatched = []
+    for key in sorted(expected):
+        value = loaded.get(key)
+        if not isinstance(value, torch.Tensor):
+            mismatched.append(key)
+        else:
+            reference = expected[key].detach().to("cpu")
+            value = value.detach().to("cpu")
+            if reference.is_floating_point() and value.is_floating_point():
+                same = torch.equal(reference.float(), value.float())
+            else:
+                same = torch.equal(reference, value)
+            if not same:
+                mismatched.append(key)
+        if len(mismatched) >= limit:
+            break
+    if mismatched:
+        raise AdapterInitError(f"adapter values did not survive loading: {mismatched}")
+
+
+def load_adapter_into_model(model, model_args: "ModelArguments", config) -> Dict[str, Any]:
+    """Load the adapter named by ``model_args.adapter_name_or_path`` into ``model``.
+
+    ``model`` is the ``VirtualModels`` wrapper returned by the Megatron branch of
+    the actor provider, whose single entry is the freshly built ``PeftModel``.
+    Runs on every rank: each rank validates its own shard against the package
+    manifest and the expected adapter keys, loads it, and reads it back. The
+    per-rank outcome then goes through ``agree_on_errors`` so one bad rank fails
+    all of them instead of letting the others enter DDP alone.
+
+    Returns the state recorded on the model as ``_adapter_init_state``.
+    """
+    import torch.distributed as dist
+
+    adapter_path = model_args.adapter_name_or_path
+    rank_record = None
+    local_error = None
+    package_path = None
+    manifest_digest = None
+    try:
+        layout_path, shard_dir, package_path = resolve_adapter_init_paths(adapter_path)
+        expected_layout = read_layout(layout_path)
+        manifest_digest = layout_digest(expected_layout)
+        actual_layout = actual_adapter_layout(config, model, model_args)
+        differences = compare_layouts(expected_layout, actual_layout)
+        if differences:
+            raise AdapterInitError(
+                f"adapter layout of {adapter_path} does not match this build: {', '.join(differences[:8])}"
+            )
+
+        checkpoint_state = _load_checkpoint_state(shard_dir)
+        if not isinstance(checkpoint_state, Mapping) or "model" not in checkpoint_state:
+            raise AdapterInitError(f"adapter checkpoint {shard_dir} has no 'model' entry")
+        shard = checkpoint_state["model"]
+
+        peft_model = model.models[0] if getattr(model, "models", None) else model
+        adapter_name = _single_adapter_name(peft_model)
+        expected_state = _adapter_state(peft_model, adapter_name)
+        missing, unexpected, shape_mismatched = compare_adapter_states(expected_state, shard)
+        if missing or unexpected or shape_mismatched:
+            raise AdapterInitError(
+                f"adapter checkpoint {shard_dir} does not fit this build: missing={missing[:5]}, "
+                f"unexpected={unexpected[:5]}, shape_mismatch={shape_mismatched[:5]}"
+            )
+
+        model.load_state_dict({adapter_name: {"model": shard}})
+
+        # Read back through the same extractor the save side uses, and require
+        # every key to hold exactly what the shard provided.
+        loaded_state = _adapter_state(peft_model, adapter_name)
+        _verify_loaded_state(shard, loaded_state)
+
+        rank_record = {
+            "rank": dist.get_rank(),
+            "keys_loaded": len(shard),
+            "state_digest": _compute_state_digest(shard),
+        }
+    except Exception as exc:  # noqa: BLE001 - every failure is reported through the collective
+        local_error = exc
+
+    errors, payloads = agree_on_errors(local_error, rank_record)
+    if errors:
+        raise AdapterInitError(describe_adapter_init_failures(errors))
+
+    receipt_path = model_args.init_receipt_path
+    if receipt_path and dist.get_rank() == 0:
+        # R3 completes this receipt after the optimizer exists (fp32 master
+        # copies) and R5 records the vLLM admission on the first generation.
+        write_init_receipt(
+            receipt_path,
+            adapter_path=package_path,
+            layout_manifest_sha256=manifest_digest,
+            rank_records=payloads,
+            optimizer_masters=None,
+            vllm_admission=None,
+        )
+
+    state = {
+        "adapter_path": package_path,
+        "receipt_path": receipt_path,
+        "layout_manifest_sha256": manifest_digest,
+        "rank_records": payloads,
+    }
+    setattr(model, ADAPTER_INIT_STATE_ATTR, state)
+    logger.info(f"loaded adapter {adapter_path} from an existing checkpoint ({len(payloads)} ranks agreed)")
+    return state
 
 
 def load_model(
@@ -600,9 +1042,25 @@ def default_actor_model_provider(
             apply_megatron_lora()
             set_linear_is_expert(model[0])
             model.models[0] = setup_lora_training(model[0].config, model[0], model_args, is_trainable, is_mca=True)
+            if model_args.adapter_name_or_path is not None:
+                if is_trainable:
+                    load_adapter_into_model(model, model_args, model[0].config)
+                else:
+                    logger.info(
+                        f"ignoring adapter_name_or_path {model_args.adapter_name_or_path} on a non-trainable model"
+                    )
         patch_model(model, config, use_mcore=True)
     else:
         # hf
+        if model_args.adapter_name_or_path is not None and is_trainable:
+            # ROLL has no HF path that loads an existing adapter into a newly
+            # built one; silently training from random LoRA weights would be a
+            # wrong start point, so refuse instead.
+            raise AdapterInitError(
+                f"HF model providers do not support initializing from an existing adapter "
+                f"(adapter_name_or_path={model_args.adapter_name_or_path!r}); drop the adapter or use the "
+                f"megatron train strategy"
+            )
         model = load_model(model_args, is_trainable, False)
         # model.config may not have pad_token_id
         if getattr(model.config, "pad_token_id", None) is None:
