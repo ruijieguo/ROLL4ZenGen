@@ -601,11 +601,49 @@ def compare_layouts(expected: Mapping[str, Any], actual: Mapping[str, Any]) -> L
     the base digest is supplied by the caller and may be absent. The result is
     sorted so callers can print it deterministically; an empty list means the
     layouts match.
+
+    That skip is for the save side only. The load side calls
+    :func:`require_base_digest` after this function to reject a null digest.
     """
     differences: List[str] = []
     _walk_layout(dict(expected), dict(actual), "", differences)
     return sorted(differences)
 
+
+def _layout_base_weights_digest(layout: Mapping[str, Any], side: str) -> str:
+    if not isinstance(layout, Mapping):
+        raise AdapterInitError(f"the layout from {side} must be a mapping")
+    base = layout.get("base")
+    digest = base.get("weights_digest") if isinstance(base, Mapping) else None
+    if digest is None:
+        raise AdapterInitError(
+            f"{_LAYOUT_WEIGHTS_DIGEST_PATH} is required in init mode, but {side} does not record it"
+        )
+    if not isinstance(digest, str) or not digest:
+        raise AdapterInitError(f"{_LAYOUT_WEIGHTS_DIGEST_PATH} from {side} must be a non-empty string")
+    return digest
+
+
+def require_base_digest(expected_layout: Mapping[str, Any], actual_layout: Mapping[str, Any]) -> None:
+    """Require both layouts to record ``base.weights_digest`` and agree on it.
+
+    :func:`compare_layouts` skips the base weight digest whenever either side
+    is null. That is right when saving: a caller not given a digest records
+    null. On the load path the same skip would let an adapter trained on
+    unknown base weights initialize against any base that agrees on the other
+    fields, so ``init`` mode calls this right after :func:`compare_layouts`.
+
+    ``expected_layout`` is the layout read from the package; ``actual_layout``
+    is the one built for this run. A null on either side, or two different
+    digests, raises ``AdapterInitError`` naming ``base.weights_digest``.
+    """
+    expected = _layout_base_weights_digest(expected_layout, "the package")
+    actual = _layout_base_weights_digest(actual_layout, "the base this run uses")
+    if expected != actual:
+        raise AdapterInitError(
+            f"{_LAYOUT_WEIGHTS_DIGEST_PATH} differs from the base this run uses: "
+            f"package has {expected}, this run has {actual}"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -650,6 +688,13 @@ def agree_on_errors(
     Both all-gathers run unconditionally on every rank, before anyone inspects
     the result, so a rank that failed with an exception still reaches the
     collective and no rank blocks at the next one.
+
+    The exception to that liveness is a rank that dies before either
+    all-gather: an OOM kill or an external kill means it never enters the
+    collective, and the surviving ranks block there until the process group's
+    timeout fires. The wait is bounded only by that timeout, so a run that hangs
+    here for the full timeout has most likely lost a rank. The timeout value is
+    set at launch, not here.
     """
     require_process_group()
     gathered_errors: List[Any] = [None] * dist.get_world_size()

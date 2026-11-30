@@ -27,6 +27,7 @@ from roll.utils.adapter_init import (
     layout_digest,
     read_init_receipt,
     read_layout,
+    require_base_digest,
     write_init_receipt,
     write_layout,
 )
@@ -298,6 +299,41 @@ def test_compare_layouts_reports_type_changes_and_extra_keys():
     actual["build"]["extra"] = "x"
     actual["peft"]["lora_rank"] = "64"
     assert compare_layouts(_layout(), actual) == ["build.extra", "peft.lora_rank"]
+
+
+def test_require_base_digest_accepts_equal_digests():
+    assert require_base_digest(_layout(), _layout()) is None
+
+
+def test_require_base_digest_rejects_null_in_either_layout():
+    # compare_layouts lets a null through; the load path must not.
+    package_missing = _layout(base_weights_digest=None)
+    run_missing = _layout(base_weights_digest=None)
+    assert compare_layouts(_layout(), package_missing) == []
+    with pytest.raises(AdapterInitError) as caught:
+        require_base_digest(package_missing, _layout())
+    assert "base.weights_digest" in str(caught.value)
+    assert "the package does not record it" in str(caught.value)
+    with pytest.raises(AdapterInitError) as caught:
+        require_base_digest(_layout(), run_missing)
+    assert "base.weights_digest" in str(caught.value)
+    assert "does not record it" in str(caught.value)
+
+
+def test_require_base_digest_rejects_different_digests():
+    with pytest.raises(AdapterInitError) as caught:
+        require_base_digest(_layout(), _layout(base_weights_digest="9" * 64))
+    message = str(caught.value)
+    assert "base.weights_digest" in message
+    assert "differs from the base this run uses" in message
+
+
+def test_require_base_digest_rejects_layouts_without_the_field():
+    layout = _layout()
+    del layout["base"]["weights_digest"]
+    with pytest.raises(AdapterInitError) as caught:
+        require_base_digest(layout, _layout())
+    assert "base.weights_digest" in str(caught.value)
 
 
 
