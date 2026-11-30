@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sys
 
 
 # These names are the public MCA/ROLL checkpoint contract. Keeping them local
@@ -662,8 +663,31 @@ def inspect_checkpoint(checkpoint, contract):
     return result
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def apply_init_arguments(cfg, args, work):
+    """Write the adapter-initialization arguments into ``sft_train.model_args``.
+
+    ``cfg`` is the OmegaConf config before resolution. A run that starts from
+    the base weights leaves ``adapter_name_or_path`` as ``None`` and writes
+    neither a receipt path nor a base digest, so its resolved config stays
+    identical to a run that never had these options. When ``--init-adapter`` is
+    given, the receipt path resolves to a concrete location
+    (``OUTPUT_DIR/init_receipt.json`` by default) so a later reader finds it
+    without being told.
+    """
+    cfg.sft_train.model_args.adapter_name_or_path = (
+        str(args.init_adapter.resolve()) if args.init_adapter else None)
+    if args.init_adapter:
+        cfg.sft_train.model_args.init_receipt_path = str(
+            args.init_receipt.resolve() if args.init_receipt else work / "init_receipt.json")
+        cfg.sft_train.model_args.base_weights_digest = args.base_weights_digest
+
+
+def build_parser():
+    """The command line parser, split out so tests can exercise it without GPU deps."""
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="Exit status 65 means adapter initialization from an existing checkpoint failed.",
+    )
     parser.add_argument("--config", type=Path, default=Path("scripts/qwen38/configs/sft_backbone.yaml"))
     parser.add_argument("--model-path", type=Path, default=os.environ.get("MODEL_PATH"))
     parser.add_argument("--output-dir", type=Path, required=True)
@@ -679,7 +703,23 @@ def main():
     parser.add_argument("--max-steps", type=int, default=100)
     parser.add_argument("--save-steps", type=int, default=50)
     parser.add_argument("--eval-steps", type=int, default=50)
-    parser.add_argument("--resume", type=Path)
+    # Resuming a run and starting one from an adapter checkpoint are different
+    # start modes: resume restores optimizer and step state, init starts at step 0.
+    start_mode = parser.add_mutually_exclusive_group()
+    start_mode.add_argument("--resume", type=Path)
+    start_mode.add_argument("--init-adapter", type=Path,
+                            help="Adapter checkpoint to initialize training from instead of the base weights; "
+                                 "written to sft_train.model_args.adapter_name_or_path")
+    parser.add_argument("--init-receipt", type=Path,
+                        help="Where the adapter initialization receipt lands; "
+                             "defaults to OUTPUT_DIR/init_receipt.json")
+    parser.add_argument("--base-weights-digest",
+                        help="sha256 of the base weights the adapter was trained on; recorded in the layout")
+    return parser
+
+
+def main():
+    parser = build_parser()
     args = parser.parse_args()
     if args.model_path is None or not args.model_path.is_dir():
         parser.error("--model-path must identify the local checkpoint")
@@ -691,6 +731,7 @@ def main():
     from roll.distributed.scheduler.initialize import init
     from roll.pipeline.sft.sft_config import SFTConfig
     from roll.pipeline.sft.sft_pipeline import SFTPipeline
+    from roll.utils.adapter_init import INIT_EXIT, AdapterInitError
 
     work = args.output_dir.resolve()
     work.mkdir(parents=True, exist_ok=True)
@@ -718,6 +759,7 @@ def main():
     cfg.checkpoint_config = {"type": "file_system", "output_dir": str(checkpoint_output),
                              "async_upload": False, "use_hard_links": args.checkpoint_hard_links}
     cfg.resume_from_checkpoint = str(args.resume.resolve()) if args.resume else False
+    apply_init_arguments(cfg, args, work)
     resolved = OmegaConf.to_container(cfg, resolve=True)
     (work / "resolved-config.json").write_text(json.dumps(resolved, indent=2) + "\n")
     config = from_dict(SFTConfig, resolved)
@@ -726,18 +768,26 @@ def main():
                           contract["topology"]["data_parallel_size"])
     (work / "checkpoint-location.json").write_text(json.dumps(config.checkpoint_config, indent=2) + "\n")
     init()
-    pipeline = SFTPipeline(config)
-    if not hasattr(pipeline, "val_dataloader") or len(pipeline.val_dataloader) == 0:
-        raise ValueError("heldout preprocessing produced no complete validation batch")
-    epoch_steps = len(pipeline.dataloader) * config.sft_train.training_args.num_train_epochs
-    actual_steps = min(epoch_steps, args.max_steps)
-    if actual_steps != args.max_steps:
-        raise ValueError(
-            f"Dataset and real DP topology yield at most {actual_steps} steps, "
-            f"expected {args.max_steps}"
-        )
-    first_step = pipeline.state.step + 1
-    pipeline.run()
+    try:
+        pipeline = SFTPipeline(config)
+        if not hasattr(pipeline, "val_dataloader") or len(pipeline.val_dataloader) == 0:
+            raise ValueError("heldout preprocessing produced no complete validation batch")
+        epoch_steps = len(pipeline.dataloader) * config.sft_train.training_args.num_train_epochs
+        actual_steps = min(epoch_steps, args.max_steps)
+        if actual_steps != args.max_steps:
+            raise ValueError(
+                f"Dataset and real DP topology yield at most {actual_steps} steps, "
+                f"expected {args.max_steps}"
+            )
+        first_step = pipeline.state.step + 1
+        pipeline.run()
+    except AdapterInitError as error:
+        # The pipeline unwraps the worker's ``RayTaskError`` before it reaches
+        # here, so a plain ``AdapterInitError`` means loading the adapter from
+        # the checkpoint failed on at least one rank. That is a bad start point,
+        # not a generic crash: exit with INIT_EXIT so the caller records T2.
+        print(f"adapter initialization from an existing checkpoint failed: {error}", file=sys.stderr, flush=True)
+        sys.exit(INIT_EXIT)
     if pipeline.state.step != args.max_steps - 1 or first_step >= args.max_steps:
         raise RuntimeError("The requested training updates were not completed")
     checkpoint = Path(config.checkpoint_config["output_dir"]) / f"checkpoint-{pipeline.state.step}"

@@ -1,6 +1,7 @@
 import asyncio
 import atexit
 import copy
+import fcntl
 import gc
 import os
 import random
@@ -28,6 +29,7 @@ from roll.distributed.strategy.strategy import InferenceStrategy
 from roll.distributed.strategy.vllm_topology import resolve_vllm_mp_topology
 from roll.third_party.vllm import create_async_llm
 from roll.third_party.vllm.compat import call_maybe_await, module_has_attributes
+from roll.utils.adapter_init import AdapterInitError, read_init_receipt, write_init_receipt
 from roll.utils.functionals import (
     concatenate_input_and_output,
     reduce_metrics,
@@ -44,6 +46,19 @@ logger = get_logger()
 # vllm accepts user provided per item ids since vllm==0.10.2,
 # see: https://github.com/vllm-project/vllm/pull/23394
 SUPPORT_MM_UUIDS = "multi_modal_uuids" in TokensPrompt.__annotations__
+
+
+def _adapter_tensor_count(rank_records) -> int:
+    """Number of adapter tensors one rank loaded, taken from the load receipt.
+
+    The load step records one ``{rank, keys_loaded, state_digest}`` per rank and
+    every rank loads the same adapter. The engine cannot be asked for the count
+    -- ``list_loras()`` reports ids -- so this reads the receipt rather than
+    probing the engine; a receipt with no rank records yields 0.
+    """
+    if not rank_records:
+        return 0
+    return max(record["keys_loaded"] for record in rank_records)
 
 
 def build_tokens_prompt(mm_inputs: Dict) -> TokensPrompt:
@@ -102,6 +117,9 @@ class VllmStrategy(InferenceStrategy):
         self._metrics_snapshot_interval = 1.0  # Snapshot every 1 second
         self._metrics_task = None
         self._headless_workers = []
+        # Set once the first generation has either recorded vLLM's admission of
+        # the adapter in the init receipt or decided there was nothing to record.
+        self._admission_recorded = False
         atexit.register(self._shutdown_headless_workers)
 
     def _shutdown_headless_workers(self):
@@ -417,6 +435,141 @@ class VllmStrategy(InferenceStrategy):
         """Check if beam search should be used based on generation_config."""
         return generation_config.get("num_beams", 1) > 1 or generation_config.get("use_beam_search", False)
 
+    # Adapter admission -----------------------------------------------------
+
+    def _requires_adapter(self) -> bool:
+        """Whether this run declared an adapter that vLLM must have admitted.
+
+        ``init`` runs copy ``actor_train.model_args.adapter_name_or_path`` onto
+        the inference role (see ``RLVRConfig``); the training worker loaded that
+        adapter from the checkpoint package and the rollout has to run on it,
+        not on the base weights. ``is_lora`` says the engine was built with LoRA
+        enabled at all, which on its own only means an adapter may arrive later.
+        """
+        return getattr(self, "is_lora", False) and bool(
+            getattr(self.worker_config.model_args, "adapter_name_or_path", None)
+        )
+
+    def _init_receipt_path(self) -> Optional[str]:
+        """Receipt for this run: the configured path, else the job output directory."""
+        configured = getattr(self.worker_config.model_args, "init_receipt_path", None)
+        if configured:
+            return configured
+        output_dir = getattr(self.worker.pipeline_config, "output_dir", None)
+        return os.path.join(output_dir, "init_receipt.json") if output_dir else None
+
+    async def _admit_lora_request(self) -> Optional[LoRARequest]:
+        """Return the adapter request for this generation, refusing to fall back to the base model.
+
+        vLLM answers a request without a ``lora_request`` from the base weights
+        and does so silently, so an empty ``list_loras()`` is only benign when
+        this run never declared an adapter. When it did, the adapter failing to
+        register means the rollout is about to score the wrong policy: raise
+        instead of generating.
+
+        More than one registered adapter is refused as well: this run is
+        assembled for exactly one (``max_loras=1``, one adapter per generation),
+        and ``list_loras()`` reports ids only, so there is no way to tell which
+        of several is this run's. Picking one would silently score some other
+        policy. The receipt therefore means "the engine admitted this run's
+        single adapter", not "these tensors match the training side".
+        """
+        if not self.is_lora:
+            return None
+        lora_int_ids = list(await self.model.list_loras())
+        if not lora_int_ids:
+            if self._requires_adapter():
+                raise AdapterInitError(
+                    "no adapter is registered in vLLM before the first generation; this run requires "
+                    f"{getattr(self.worker_config.model_args, 'adapter_name_or_path', None)!r} "
+                    "and must not fall back to the base model"
+                )
+            return None
+        if len(lora_int_ids) > 1:
+            raise AdapterInitError(
+                f"vLLM holds {len(lora_int_ids)} adapters {lora_int_ids} before the first generation; "
+                "this run must see exactly one adapter, because the engine reports ids only and a run "
+                "assembled for one adapter cannot tell which of several to generate from"
+            )
+        lora_int_id = lora_int_ids[0]
+        await self._record_adapter_admission(lora_int_id)
+        return LoRARequest(lora_name=f"{lora_int_id}", lora_int_id=lora_int_id, lora_path="dummy_lora_path")
+
+    async def _record_adapter_admission(self, lora_int_id: int) -> None:
+        """Record in the init receipt that vLLM admitted the adapter, once.
+
+        The receipt is built up by whichever step has new information for it
+        (adapter load, optimizer masters, this one), so it is read, the single
+        ``vllm_admission`` field replaced, and written back atomically. A
+        missing receipt is not recreated: the run did not initialize through the
+        adapter-load path that writes one, and inventing one would claim more
+        than happened -- warn instead. Only the first inference worker writes;
+        the others see the recorded value and leave the file alone.
+
+        ``tensor_count`` is the number of adapter tensors the load step recorded
+        for one rank, i.e. the size of the adapter vLLM was asked to admit.
+        vLLM's ``list_loras()`` reports adapter ids only, so the count cannot be
+        read back from the engine without another worker RPC.
+
+        Two inference rank-0 workers can race here, so the read-modify-write
+        runs under an exclusive ``fcntl.flock`` on a sibling ``<receipt>.lock``
+        file (created on first use, released in ``finally``). Without it the
+        second writer's read could predate the first writer's replace and
+        rewrite a stale copy of the other fields.
+        """
+        if getattr(self, "_admission_recorded", False):
+            return
+        self._admission_recorded = True
+        if getattr(self.worker, "rank", 0) != 0:
+            return
+        path = self._init_receipt_path()
+        if path is None:
+            logger.warning("adapter was admitted by vLLM but no init receipt path is configured")
+            return
+        if not os.path.isfile(path):
+            logger.warning(
+                f"adapter {lora_int_id} was admitted by vLLM but the init receipt {path} does not exist; "
+                "the admission is recorded nowhere because this run wrote no adapter-init receipt"
+            )
+            return
+        lock_path = f"{path}.lock"
+        lock_handle = None
+        try:
+            try:
+                lock_handle = open(lock_path, "a+")
+            except OSError as error:
+                raise AdapterInitError(
+                    f"cannot open lock file: {error.strerror or type(error).__name__}"
+                ) from None
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
+            receipt = read_init_receipt(path)
+            if receipt.get("vllm_admission") is not None:
+                logger.info(f"init receipt already records vLLM admission {receipt['vllm_admission']}")
+                return
+            admission = {
+                "adapter_name": f"{lora_int_id}",
+                "tensor_count": _adapter_tensor_count(receipt.get("rank_records")),
+            }
+            write_init_receipt(
+                path,
+                adapter_path=receipt["adapter_path"],
+                layout_manifest_sha256=receipt["layout_manifest_sha256"],
+                rank_records=receipt["rank_records"],
+                optimizer_masters=receipt["optimizer_masters"],
+                vllm_admission=admission,
+            )
+        except AdapterInitError as error:
+            # An unreadable or unwritable receipt is a real init failure: recording
+            # the admission is part of proving the run uses the adapter it claims.
+            raise AdapterInitError(f"cannot record vLLM adapter admission in {path}: {error}") from None
+        finally:
+            if lock_handle is not None:
+                try:
+                    fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+                finally:
+                    lock_handle.close()
+        logger.info(f"recorded vLLM adapter admission {admission} in {path}")
+
     async def _generate_standard(self, batch: DataProto, generation_config: Dict) -> torch.Tensor:
         """Standard generate method for non-beam search cases."""
         sampling_params = SamplingParams(**create_sampling_params_for_vllm(gen_kwargs=generation_config))
@@ -431,12 +584,7 @@ class VllmStrategy(InferenceStrategy):
                 for prompt in gather_unpadded_input_ids(input_ids=input_ids, attention_mask=attention_mask)
             ]
 
-        lora_request = None
-        if self.is_lora:
-            lora_int_ids = list(await self.model.list_loras())
-            if len(lora_int_ids) > 0:
-                lora_int_id = lora_int_ids[0]
-                lora_request = LoRARequest(lora_name=f"{lora_int_id}", lora_int_id=lora_int_id, lora_path="dummy_lora_path")
+        lora_request = await self._admit_lora_request()
 
         async def _generate(prompt):
             request_id = random_uuid()
@@ -469,6 +617,16 @@ class VllmStrategy(InferenceStrategy):
 
     async def _generate_with_beam_search(self, batch: DataProto, generation_config: Dict) -> torch.Tensor:
         """Generate using beam search method."""
+        # ``beam_search`` takes no ``lora_request`` in vLLM, so this path always
+        # answers from the base weights. That is fine for a run without a
+        # declared adapter and wrong for one that has it; refuse rather than
+        # score the wrong policy.
+        if self._requires_adapter():
+            raise AdapterInitError(
+                "vLLM beam search cannot take a LoRA request; this run requires "
+                f"{getattr(self.worker_config.model_args, 'adapter_name_or_path', None)!r} "
+                "and must not fall back to the base model"
+            )
         # Create beam search parameters
         beam_params = BeamSearchParams(
             beam_width=generation_config.get("num_beams", 1),
@@ -534,12 +692,7 @@ class VllmStrategy(InferenceStrategy):
         else:
             prompt = TokensPrompt(prompt_token_ids=payload["input_ids"])
 
-        lora_request = None
-        if self.is_lora:
-            lora_int_ids = list(await self.model.list_loras())
-            if len(lora_int_ids) > 0:
-                lora_int_id = lora_int_ids[0]
-                lora_request = LoRARequest(lora_name=f"{lora_int_id}", lora_int_id=lora_int_id, lora_path="dummy_lora_path")
+        lora_request = await self._admit_lora_request()
 
         result_generator = self.model.generate(
             prompt=prompt,

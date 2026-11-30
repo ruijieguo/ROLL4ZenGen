@@ -32,6 +32,7 @@ from roll.utils.constants import RAY_NAMESPACE
 from roll.utils.worker_state import WorkerState
 from roll.pipeline.rlvr.rlvr_config import RLVRConfig
 from roll.pipeline.rlvr.utils import dump_batch_to_reward_system, dump_rollout_to_specific_path
+from roll.utils.adapter_init_errors import raise_unwrapped_adapter_init_error
 from roll.utils.dynamic_batching import dynamic_batching_shard
 from roll.utils.functionals import (
     RunningMoments,
@@ -403,7 +404,16 @@ class RLVRPipeline(BasePipeline):
         refs.extend(self.actor_train.initialize(pipeline_config=self.pipeline_config, blocking=False))
         if self.pipeline_config.adv_estimator == "gae":
             refs.extend(self.critic.initialize(pipeline_config=self.pipeline_config, blocking=False))
-        ray.get(refs)
+        # Adapter initialization from an existing checkpoint runs inside the
+        # training workers, so its failure arrives wrapped: ``AdapterInitError``
+        # directly, or inside a ``RayTaskError``'s cause chain. Unwrap it here so
+        # the GRPO driver can map it to its dedicated exit code instead of
+        # reporting a generic worker failure. Every other error is re-raised
+        # untouched.
+        try:
+            ray.get(refs)
+        except Exception as error:
+            raise_unwrapped_adapter_init_error(error)
 
         ray.get([scheduler.initialize.remote() for scheduler in self.generate_schedulers.values()])
         if self.val_dataset:
@@ -507,6 +517,18 @@ class RLVRPipeline(BasePipeline):
 
     @torch.no_grad()
     def run(self):
+        # The vLLM admission check runs on the first generation, so an adapter
+        # failure that only the inference side can see surfaces inside the
+        # rollout ``ray.get`` below, not during ``initialize``. Unwrap every
+        # ``ray.get`` in the step loop the same way the init path does, so the
+        # GRPO driver can still map it to its dedicated exit code. Other
+        # failures keep their own type and traceback.
+        try:
+            self._run_steps()
+        except Exception as error:
+            raise_unwrapped_adapter_init_error(error)
+
+    def _run_steps(self):
         if self.resume_from_checkpoint:
             rng_directory = os.path.join(self.resume_from_checkpoint, "pipeline")
             rng_file = os.path.join(rng_directory, "rng_state_pipeline.pth")

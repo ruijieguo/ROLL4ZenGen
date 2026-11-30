@@ -4,7 +4,7 @@ import random
 from collections import defaultdict
 from contextlib import contextmanager, nullcontext
 from functools import partial
-from typing import TYPE_CHECKING, Callable, Dict, Iterator, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 import ray
@@ -59,7 +59,13 @@ from roll.datasets.collator import collate_fn_to_dict_list
 from roll.distributed.executor.worker import Worker
 from roll.distributed.scheduler.protocol import DataProto
 from roll.distributed.strategy.strategy import InferenceStrategy, TrainStrategy
-from roll.models.model_providers import default_processor_provider, default_tokenizer_provider, freeze_except_mtp
+from roll.models.model_providers import (
+    ADAPTER_INIT_STATE_ATTR as _ADAPTER_INIT_STATE_ATTR,
+    actual_adapter_layout,
+    default_processor_provider,
+    default_tokenizer_provider,
+    freeze_except_mtp,
+)
 from roll.platforms import current_platform
 from roll.third_party.megatron.compile_warmup import compile_warmup_pipeline_stages
 from roll.third_party.megatron.model_update import MegatronWeightUpdater
@@ -83,6 +89,14 @@ from roll.third_party.megatron.router_replay_utils import (
 )
 from roll.third_party.megatron.tensor_parallel import vocab_parallel_entropy
 from roll.third_party.megatron.util import unwrap_model
+from roll.utils.adapter_init import (
+    AdapterInitError,
+    _compute_tensor_digest,
+    agree_on_errors,
+    read_init_receipt,
+    write_init_receipt,
+    write_layout,
+)
 from roll.utils.constants import (
     DIST_OPTIMIZER_DIR,
     IGNORE_INDEX,
@@ -125,6 +139,147 @@ def _to_megatron_include(include):
     if include is None:
         return list(MegatronOffloadStateType)
     return [_INCLUDE_MAP[s] for s in include if s in _INCLUDE_MAP]
+
+
+def _optimizer_master_pairs(optimizer: Any) -> Dict[int, torch.Tensor]:
+    """Map ``id(model parameter)`` to that parameter's fp32 optimizer master copy.
+
+    Megatron keeps the master in one of three places depending on the wrapper,
+    and the attribute names are version sensitive, so every layout in use here
+    is accepted:
+
+    * ``model_fp32_groups`` zipped with ``shard_fp32_groups`` -- adapters are
+      native fp32 parameters, so their shard view *is* the master
+      (``offload_states_patch.py`` documents exactly this);
+    * ``model_float16_groups`` zipped with ``shard_fp32_from_float16_groups`` --
+      a bf16 parameter and its fp32 master shard;
+    * ``param_to_fp32_param`` -- the CPU offload Hybrid optimizer's
+      shard-to-master map. Its keys are the *shard* objects, so a bf16 parameter
+      reaches its master through ``shard_float16_groups``.
+
+    Anything else raises ``AdapterInitError`` with "optimizer master parameters
+    not found" rather than silently skipping the check, per the P3 ruling.
+    """
+    pairs: Dict[int, torch.Tensor] = {}
+    leaves = getattr(optimizer, "chained_optimizers", None) or [optimizer]
+    for leaf in leaves:
+        hybrid_mapping = getattr(leaf, "param_to_fp32_param", None)
+        if not hybrid_mapping:
+            hybrid_mapping = getattr(getattr(leaf, "optimizer", None), "param_to_fp32_param", None) or {}
+        else:
+            hybrid_mapping = dict(hybrid_mapping)
+
+        for model_group, shard_group in zip(
+            getattr(leaf, "model_fp32_groups", None) or [], getattr(leaf, "shard_fp32_groups", None) or []
+        ):
+            if len(model_group) != len(shard_group):
+                raise AdapterInitError("optimizer master parameters not found (fp32 shard count mismatch)")
+            for param, master in zip(model_group, shard_group):
+                if master is not None:
+                    pairs[id(param)] = master
+
+        model_groups = getattr(leaf, "model_float16_groups", None) or []
+        master_groups = getattr(leaf, "shard_fp32_from_float16_groups", None) or []
+        shard_groups = getattr(leaf, "shard_float16_groups", None) or []
+        for index, model_group in enumerate(model_groups):
+            masters = master_groups[index] if index < len(master_groups) else []
+            shards = shard_groups[index] if index < len(shard_groups) else []
+            if masters and len(masters) != len(model_group):
+                raise AdapterInitError("optimizer master parameters not found (bf16 shard count mismatch)")
+            for offset, param in enumerate(model_group):
+                master = masters[offset] if offset < len(masters) else None
+                if master is None and offset < len(shards):
+                    # Hybrid keys its masters by shard; the fp8 placeholder case
+                    # has no shard and stays unpaired.
+                    master = hybrid_mapping.get(shards[offset])
+                if master is not None:
+                    pairs[id(param)] = master
+    if not pairs:
+        raise AdapterInitError("optimizer master parameters not found")
+    return pairs
+
+
+def _select_spot_check_keys(names: Sequence[str]) -> List[str]:
+    """The first, middle, and last name in sorted order, without repeats.
+
+    Fewer keys (one or two) are fine; an empty input is not, because it means
+    the model has no adapter parameters to check.
+    """
+    ordered = sorted(set(names))
+    if not ordered:
+        raise AdapterInitError("no adapter parameters to spot check")
+    chosen = [ordered[0], ordered[len(ordered) // 2], ordered[-1]]
+    keys: List[str] = []
+    for key in chosen:
+        if key not in keys:
+            keys.append(key)
+    return keys
+
+
+def _masters_match_values(master: torch.Tensor, parameter: torch.Tensor) -> bool:
+    """Whether a master copy holds exactly the parameter's current values."""
+    if master.shape != parameter.shape:
+        return False
+    # A bf16 parameter's fp32 master is its exact widening; casting back is
+    # lossless, so compare in the parameter's dtype in every case.
+    return torch.equal(master.detach().to(parameter.dtype).cpu(), parameter.detach().cpu())
+
+
+def _adapter_master_records(
+    adapter_parameters: Mapping[str, torch.Tensor], optimizer: Any
+) -> List[Dict[str, str]]:
+    """Verify and digest the fp32 master copy of three adapter parameters.
+
+    ``adapter_parameters`` maps a parameter name to the live model tensor; the
+    masters come from :func:`_optimizer_master_pairs`. A master that cannot be
+    found for a selected key, or that does not hold the loaded values, is an
+    error: the whole point is to catch an optimizer built before the adapter
+    was loaded, which would leave the masters at their random init.
+    """
+    pairs = _optimizer_master_pairs(optimizer)
+    records: List[Dict[str, str]] = []
+    for key in _select_spot_check_keys(list(adapter_parameters)):
+        parameter = adapter_parameters[key]
+        master = pairs.get(id(parameter))
+        if master is None:
+            raise AdapterInitError(f"fp32 master copy not found for adapter parameter {key!r}")
+        if not isinstance(master, torch.Tensor):
+            raise AdapterInitError(f"fp32 master copy for adapter parameter {key!r} is not a tensor")
+        if not _masters_match_values(master, parameter):
+            raise AdapterInitError(
+                f"fp32 master copy of adapter parameter {key!r} does not hold the loaded values"
+            )
+        records.append({"key": key, "digest": _compute_tensor_digest(master)})
+    return records
+
+
+def _complete_init_receipt(path: str, optimizer_masters: Sequence[Mapping[str, str]]) -> Dict[str, Any]:
+    """Rewrite an init receipt with ``optimizer_masters`` and everything else kept.
+
+    The receipt was written by the model provider at load time; only this field
+    becomes available after the optimizer exists, so it is added by rewriting
+    the same document from its own values.
+    """
+    receipt = read_init_receipt(path)
+    return write_init_receipt(
+        path,
+        adapter_path=receipt["adapter_path"],
+        layout_manifest_sha256=receipt["layout_manifest_sha256"],
+        rank_records=receipt["rank_records"],
+        optimizer_masters=optimizer_masters,
+        vllm_admission=receipt["vllm_admission"],
+    )
+
+
+def _adapter_parameter_tensors(models: Sequence["torch.nn.Module"]) -> Dict[str, torch.Tensor]:
+    """Named LoRA parameters of the unwrapped model chunks, keyed by name."""
+    found: Dict[str, torch.Tensor] = {}
+    for index, model in enumerate(models):
+        prefix = "" if len(models) == 1 else f"model{index}."
+        for name, parameter in model.named_parameters():
+            if "lora_A" in name or "lora_B" in name:
+                found[prefix + name] = parameter
+    return found
 
 
 class MegatronInferStrategy(InferenceStrategy):
@@ -1531,6 +1686,12 @@ class MegatronTrainStrategy(MegatronInferStrategy, TrainStrategy):
 
         bind_megatron_offload_states_func(optimizer=self.optimizer)
 
+        # The adapter was loaded before DDP and the optimizer existed, so the
+        # optimizer's fp32 master copies were built from the loaded values. This
+        # is the check that a load which "went through" did not leave the
+        # masters at their random initialization. Every rank runs it; a failure
+        # is an AdapterInitError for the driver to map to INIT_EXIT.
+        self._verify_adapter_init_optimizer_masters()
 
         self.worker.rank_info.dp_rank = mpu.get_data_parallel_rank()
         self.worker.rank_info.dp_size = mpu.get_data_parallel_world_size()
@@ -1846,6 +2007,55 @@ class MegatronTrainStrategy(MegatronInferStrategy, TrainStrategy):
                 infer_cluster=infer_cluster,
             )
 
+    def _write_adapter_layout(self, save_dir: str) -> str:
+        """Write ``adapter_layout.json`` beside the saved adapter and return its digest.
+
+        Values come from ``model_providers.actual_adapter_layout``, the same
+        function the loader compares against, so a checkpoint this run writes
+        can initialize a later run with the same build.
+        """
+        # The unwrapped PeftModel, not the DDP wrapper: the loader builds the
+        # same manifest from the same object, so module paths match exactly.
+        layout = actual_adapter_layout(
+            self.model.config, self.models_unwrapped[0], self.worker_config.model_args
+        )
+        path = os.path.join(save_dir, "adapter_layout.json")
+        digest = write_layout(path, layout)
+        logger.info(f"adapter layout manifest: {path} (digest {digest})")
+        return digest
+
+    def _verify_adapter_init_optimizer_masters(self) -> None:
+        """Spot-check the fp32 master copies after an adapter-initialized start.
+
+        Runs only when the model carries the provider's init marker. Every rank
+        resolves and checks its own masters, then the outcomes go through
+        ``agree_on_errors`` so one failing rank stops all of them before they
+        reach the barrier at the end of ``initialize``. The receipt is a single
+        document, so rank 0 rewrites it; the marker is cleared only once the
+        whole group agreed.
+        """
+        marker = getattr(self.model, _ADAPTER_INIT_STATE_ATTR, None)
+        if marker is None:
+            return
+        records = None
+        local_error = None
+        try:
+            records = _adapter_master_records(_adapter_parameter_tensors(self.models_unwrapped), self.optimizer)
+        except AdapterInitError as exc:
+            local_error = exc
+        errors, payloads = agree_on_errors(local_error, records)
+        if errors:
+            raise AdapterInitError("adapter init fp32 master check failed: " + "; ".join(errors[:3]))
+        records = payloads[0] if payloads else records
+        receipt_path = marker.get("receipt_path")
+        if receipt_path and records and (not dist.is_initialized() or dist.get_rank() == 0):
+            _complete_init_receipt(receipt_path, records)
+        setattr(self.model, _ADAPTER_INIT_STATE_ATTR, None)
+        logger.info(
+            f"adapter init: verified fp32 masters for {len(records or [])} keys"
+            + (f" and completed {receipt_path}" if receipt_path else "")
+        )
+
     def save_checkpoint(self, save_dir, global_step, ckpt_id, tag="checkpoint", local_state_path=None, **kwargs):
         logger.info(f"save_dir: {save_dir}")
         if local_state_path is None:
@@ -1903,6 +2113,12 @@ class MegatronTrainStrategy(MegatronInferStrategy, TrainStrategy):
                 asset_hook = getattr(self.models_unwrapped[0], "save_external_assets", None)
                 if asset_hook is not None:
                     asset_hook(save_dir)
+                # The layout manifest sits beside the adapter directory so the
+                # whole checkpoint directory can serve as an init package. Only
+                # rank 0 writes it, after the adapter weights, so it never
+                # describes a half-written checkpoint.
+                if dist.get_rank() == 0:
+                    self._write_adapter_layout(save_dir)
             else:
                 self.models_unwrapped[0].save_pretrained(save_dir, ckpt_format=ckpt_format)
         else:

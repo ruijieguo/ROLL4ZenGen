@@ -17,6 +17,7 @@ from roll.models.model_providers import default_tokenizer_provider
 from roll.pipeline.base_pipeline import BasePipeline
 from roll.pipeline.sft.sft_config import SFTConfig
 from roll.pipeline.sft.step_planning import resolve_sft_step_plan
+from roll.utils.adapter_init_errors import raise_unwrapped_adapter_init_error
 from roll.utils.constants import IGNORE_INDEX
 from roll.utils.logging import get_logger
 from roll.utils.metrics.metrics_manager import MetricsManager
@@ -192,7 +193,14 @@ class SFTPipeline(BasePipeline):
             resource_manager=self.resource_manager,
             worker_config=self.pipeline_config.sft_train
         )
-        ray.get(self.sft_train.initialize(pipeline_config=self.pipeline_config, blocking=False))
+        # Adapter initialization from an existing checkpoint runs inside the
+        # workers, so its failure arrives wrapped: ``AdapterInitError`` directly
+        # on a local cluster, or inside a ``RayTaskError``'s cause chain. The
+        # driver must see the plain error to map it to its dedicated exit code.
+        try:
+            ray.get(self.sft_train.initialize(pipeline_config=self.pipeline_config, blocking=False))
+        except Exception as error:
+            raise_unwrapped_adapter_init_error(error)
 
         dp_size = self.sft_train.dp_size
         ga_steps = self.pipeline_config.sft_train.training_args.gradient_accumulation_steps

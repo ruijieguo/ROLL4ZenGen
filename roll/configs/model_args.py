@@ -75,6 +75,25 @@ class ModelArguments(LoraArguments):
         default=None,
         metadata={"help": "Path to the adapter weight or identifier from huggingface.co/models."},
     )
+    init_receipt_path: Optional[str] = field(
+        default=None,
+        metadata={
+            "help": (
+                "Where to write init_receipt.json when training starts from the adapter in "
+                "adapter_name_or_path. Ignored when adapter_name_or_path is None."
+            )
+        },
+    )
+    base_weights_digest: Optional[str] = field(
+        default=None,
+        metadata={
+            "help": (
+                "sha256 digest of the base weights the adapter was trained on. Recorded in the adapter "
+                "layout manifest as base.weights_digest; never computed here because hashing the full base "
+                "takes minutes on every rank."
+            )
+        },
+    )
     attn_implementation: Optional[Literal["sdpa", "fa2", "auto"]] = field(
         default=None,
         metadata={"help": "Enable FlashAttention for faster training and inference."},
