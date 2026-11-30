@@ -163,6 +163,8 @@ class RLVRConfig(PPOConfig):
         self.actor_infer.generating_args.num_return_sequences = self.num_return_sequences_in_group
         super().__post_init__()
 
+        self._propagate_adapter_init_config()
+
         # default worker_cls
         if self.actor_train.worker_cls is None:
             self.actor_train.worker_cls = "roll.pipeline.rlvr.actor_worker.ActorWorker"
@@ -275,6 +277,31 @@ class RLVRConfig(PPOConfig):
 
         # Apply OPD configuration at the end (handles student_train/student_infer/teacher mapping)
         self._apply_opd_config()
+
+    def _propagate_adapter_init_config(self):
+        """Give the inference role the adapter-init settings declared on the training role.
+
+        ``init`` runs carry ``actor_train.model_args.adapter_name_or_path`` (and
+        ``init_receipt_path``) because the training worker is the one that loads
+        the adapter from the checkpoint package. The inference worker needs the
+        same two values: the adapter path is what tells the strategy this run
+        requires an adapter to be present in vLLM, and the receipt path is where
+        the first generation records that vLLM admitted it. Only values the
+        caller left unset on ``actor_infer`` are copied, so a config that
+        already names a different inference adapter keeps it.
+        """
+        for name in ("adapter_name_or_path", "init_receipt_path"):
+            # ``init_receipt_path`` arrives with the provider hook; a run built
+            # against an older model_args has nothing to propagate for it.
+            if not hasattr(self.actor_train.model_args, name):
+                continue
+            train_value = getattr(self.actor_train.model_args, name, None)
+            if not train_value:
+                continue
+            if getattr(self.actor_infer.model_args, name, None):
+                continue
+            setattr(self.actor_infer.model_args, name, train_value)
+            logger.info(f"actor_infer.model_args.{name} inherited from actor_train: {train_value}")
 
     def to_dict(self):
         return dataclasses.asdict(self)

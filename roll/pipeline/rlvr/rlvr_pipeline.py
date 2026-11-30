@@ -32,6 +32,7 @@ from roll.utils.constants import RAY_NAMESPACE
 from roll.utils.worker_state import WorkerState
 from roll.pipeline.rlvr.rlvr_config import RLVRConfig
 from roll.pipeline.rlvr.utils import dump_batch_to_reward_system, dump_rollout_to_specific_path
+from roll.utils.adapter_init_errors import raise_unwrapped_adapter_init_error
 from roll.utils.dynamic_batching import dynamic_batching_shard
 from roll.utils.functionals import (
     RunningMoments,
@@ -403,7 +404,16 @@ class RLVRPipeline(BasePipeline):
         refs.extend(self.actor_train.initialize(pipeline_config=self.pipeline_config, blocking=False))
         if self.pipeline_config.adv_estimator == "gae":
             refs.extend(self.critic.initialize(pipeline_config=self.pipeline_config, blocking=False))
-        ray.get(refs)
+        # Adapter initialization from an existing checkpoint runs inside the
+        # training workers, so its failure arrives wrapped: ``AdapterInitError``
+        # directly, or inside a ``RayTaskError``'s cause chain. Unwrap it here so
+        # the GRPO driver can map it to its dedicated exit code instead of
+        # reporting a generic worker failure. Every other error is re-raised
+        # untouched.
+        try:
+            ray.get(refs)
+        except Exception as error:
+            raise_unwrapped_adapter_init_error(error)
 
         ray.get([scheduler.initialize.remote() for scheduler in self.generate_schedulers.values()])
         if self.val_dataset:
