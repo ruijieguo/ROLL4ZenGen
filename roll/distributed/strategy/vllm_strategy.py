@@ -1,6 +1,7 @@
 import asyncio
 import atexit
 import copy
+import fcntl
 import gc
 import os
 import random
@@ -465,6 +466,13 @@ class VllmStrategy(InferenceStrategy):
         this run never declared an adapter. When it did, the adapter failing to
         register means the rollout is about to score the wrong policy: raise
         instead of generating.
+
+        More than one registered adapter is refused as well: this run is
+        assembled for exactly one (``max_loras=1``, one adapter per generation),
+        and ``list_loras()`` reports ids only, so there is no way to tell which
+        of several is this run's. Picking one would silently score some other
+        policy. The receipt therefore means "the engine admitted this run's
+        single adapter", not "these tensors match the training side".
         """
         if not self.is_lora:
             return None
@@ -477,6 +485,12 @@ class VllmStrategy(InferenceStrategy):
                     "and must not fall back to the base model"
                 )
             return None
+        if len(lora_int_ids) > 1:
+            raise AdapterInitError(
+                f"vLLM holds {len(lora_int_ids)} adapters {lora_int_ids} before the first generation; "
+                "this run must see exactly one adapter, because the engine reports ids only and a run "
+                "assembled for one adapter cannot tell which of several to generate from"
+            )
         lora_int_id = lora_int_ids[0]
         await self._record_adapter_admission(lora_int_id)
         return LoRARequest(lora_name=f"{lora_int_id}", lora_int_id=lora_int_id, lora_path="dummy_lora_path")
@@ -496,6 +510,12 @@ class VllmStrategy(InferenceStrategy):
         for one rank, i.e. the size of the adapter vLLM was asked to admit.
         vLLM's ``list_loras()`` reports adapter ids only, so the count cannot be
         read back from the engine without another worker RPC.
+
+        Two inference rank-0 workers can race here, so the read-modify-write
+        runs under an exclusive ``fcntl.flock`` on a sibling ``<receipt>.lock``
+        file (created on first use, released in ``finally``). Without it the
+        second writer's read could predate the first writer's replace and
+        rewrite a stale copy of the other fields.
         """
         if getattr(self, "_admission_recorded", False):
             return
@@ -512,7 +532,16 @@ class VllmStrategy(InferenceStrategy):
                 "the admission is recorded nowhere because this run wrote no adapter-init receipt"
             )
             return
+        lock_path = f"{path}.lock"
+        lock_handle = None
         try:
+            try:
+                lock_handle = open(lock_path, "a+")
+            except OSError as error:
+                raise AdapterInitError(
+                    f"cannot open lock file: {error.strerror or type(error).__name__}"
+                ) from None
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
             receipt = read_init_receipt(path)
             if receipt.get("vllm_admission") is not None:
                 logger.info(f"init receipt already records vLLM admission {receipt['vllm_admission']}")
@@ -533,6 +562,12 @@ class VllmStrategy(InferenceStrategy):
             # An unreadable or unwritable receipt is a real init failure: recording
             # the admission is part of proving the run uses the adapter it claims.
             raise AdapterInitError(f"cannot record vLLM adapter admission in {path}: {error}") from None
+        finally:
+            if lock_handle is not None:
+                try:
+                    fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+                finally:
+                    lock_handle.close()
         logger.info(f"recorded vLLM adapter admission {admission} in {path}")
 
     async def _generate_standard(self, batch: DataProto, generation_config: Dict) -> torch.Tensor:

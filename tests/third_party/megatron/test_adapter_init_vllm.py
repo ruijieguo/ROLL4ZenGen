@@ -11,6 +11,7 @@ base-model fallback, and a run that did not must behave exactly as before.
 """
 import ast
 import asyncio
+import fcntl
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -99,6 +100,7 @@ def _namespace():
     namespace = {
         "AdapterInitError": AdapterInitError,
         "LoRARequest": _LoRARequest,
+        "fcntl": fcntl,
         "read_init_receipt": read_init_receipt,
         "write_init_receipt": writes,
         "logger": logger,
@@ -171,6 +173,37 @@ def test_required_adapter_is_a_config_claim_not_only_a_lora_engine(tmp_path):
     assert strategy.model.list_calls == 0
 
 
+def test_more_than_one_adapter_refuses_generation(tmp_path):
+    # list_loras() reports ids only, so with several registered there is no way
+    # to tell which one this run's adapter is; picking one would score another
+    # policy silently.
+    _write_receipt(tmp_path)
+    namespace = _namespace()
+    strategy = _strategy(namespace, tmp_path, lora_int_ids=[7, 8])
+
+    with pytest.raises(AdapterInitError) as caught:
+        asyncio.run(strategy._admit_lora_request())
+
+    message = str(caught.value)
+    assert "must see exactly one adapter" in message
+    assert "2 adapters" in message
+    assert "[7, 8]" in message
+    assert namespace["writes"].calls == []
+    assert read_init_receipt(tmp_path / "init_receipt.json")["vllm_admission"] is None
+
+
+def test_extra_adapter_refuses_even_without_a_declared_adapter(tmp_path):
+    # An engine assembled for one adapter that suddenly holds two is a
+    # misassembly regardless of what the config claims.
+    namespace = _namespace()
+    strategy = _strategy(namespace, tmp_path, adapter_path=None, lora_int_ids=[5, 6])
+
+    with pytest.raises(AdapterInitError) as caught:
+        asyncio.run(strategy._admit_lora_request())
+
+    assert "must see exactly one adapter" in str(caught.value)
+
+
 # --- admission record ------------------------------------------------------
 
 
@@ -241,6 +274,35 @@ def test_tensor_count_comes_from_the_load_records(tmp_path):
     strategy = _strategy(namespace, tmp_path, lora_int_ids=[11])
     asyncio.run(strategy._admit_lora_request())
     assert read_init_receipt(tmp_path / "init_receipt.json")["vllm_admission"]["tensor_count"] == 12
+
+
+def test_admission_takes_and_releases_a_sibling_lock(tmp_path):
+    # The lock file is created next to the receipt and left unlocked when done,
+    # so a second rank-0 worker can take it immediately.
+    _write_receipt(tmp_path)
+    namespace = _namespace()
+    strategy = _strategy(namespace, tmp_path, lora_int_ids=[7])
+
+    asyncio.run(strategy._admit_lora_request())
+
+    lock_path = tmp_path / "init_receipt.json.lock"
+    assert lock_path.exists()
+    with open(lock_path, "a+") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def test_lock_is_released_even_when_the_receipt_is_unreadable(tmp_path):
+    (tmp_path / "init_receipt.json").write_text(json.dumps({"schema": "wrong"}))
+    namespace = _namespace()
+    strategy = _strategy(namespace, tmp_path, lora_int_ids=[7])
+
+    with pytest.raises(AdapterInitError):
+        asyncio.run(strategy._admit_lora_request())
+
+    with open(tmp_path / "init_receipt.json.lock", "a+") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 # --- beam search -----------------------------------------------------------
