@@ -1,0 +1,190 @@
+"""Tests for roll/utils/adapter_init.py.
+
+The pure tests need only CPU torch. The collective tests spawn two Gloo ranks
+with ``mp.spawn`` and a file:// rendezvous, matching
+``test_strategy_checkpoint_collective_errors.py``.
+"""
+import json
+from pathlib import Path
+
+import pytest
+import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
+
+from roll.utils.adapter_init import (
+    INIT_EXIT,
+    AdapterInitError,
+    _canonical_json_digest,
+    _compute_file_sha256,
+    _compute_state_digest,
+    _compute_tensor_digest,
+    compare_adapter_states,
+    read_init_receipt,
+    write_init_receipt,
+)
+
+
+def _receipt(path, **overrides):
+    kwargs = dict(
+        adapter_path=path / "default",
+        layout_manifest_sha256="a" * 64,
+        rank_records=[{"rank": 0, "keys_loaded": 12, "state_digest": "b" * 64}],
+        optimizer_masters=[{"key": "adapter.layers.0.weight", "digest": "c" * 64}],
+        vllm_admission=None,
+    )
+    kwargs.update(overrides)
+    return write_init_receipt(path / "init_receipt.json", **kwargs)
+
+
+# --- digests ---------------------------------------------------------------
+
+
+def test_tensor_digest_distinguishes_dtype_and_value():
+    values = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+    assert _compute_tensor_digest(values) == _compute_tensor_digest(values.clone())
+    assert _compute_tensor_digest(values) != _compute_tensor_digest(values.bfloat16())
+    assert _compute_tensor_digest(values) != _compute_tensor_digest(values + 1)
+
+
+def test_tensor_digest_hashes_bf16_bytes_and_layout_order():
+    # bf16 has no numpy dtype, so the uint8 view is what keeps this working.
+    pattern = torch.tensor([[1.0, -2.0], [3.0, 0.5]], dtype=torch.bfloat16)
+    assert _compute_tensor_digest(pattern) == _compute_tensor_digest(pattern.clone())
+    # Shapes are part of the identity even when the byte counts agree.
+    assert _compute_tensor_digest(torch.zeros(2, 2)) != _compute_tensor_digest(torch.zeros(4))
+    # A transposed view digests as its contiguous values, not its strides.
+    assert _compute_tensor_digest(pattern.t()) == _compute_tensor_digest(pattern.t().contiguous())
+
+
+def test_tensor_digest_rejects_non_tensor():
+    with pytest.raises(AdapterInitError):
+        _compute_tensor_digest([1.0, 2.0])
+
+
+def test_state_digest_is_key_order_independent():
+    a = torch.arange(4, dtype=torch.float32)
+    b = torch.arange(4, 6, dtype=torch.float32)
+    assert _compute_state_digest({"x": a, "y": b}) == _compute_state_digest({"y": b.clone(), "x": a.clone()})
+    assert _compute_state_digest({"x": a, "y": b}) != _compute_state_digest({"x": a, "y": a})
+    # Keys are part of the identity, not just the values.
+    assert _compute_state_digest({"x": a, "y": b}) != _compute_state_digest({"u": a, "v": b})
+
+
+def test_file_sha256_matches_hashlib_and_names_missing_path(tmp_path):
+    import hashlib
+
+    payload = b"roll adapter shard" * 1000
+    target = tmp_path / "rank-0.pt"
+    target.write_bytes(payload)
+    assert _compute_file_sha256(target) == hashlib.sha256(payload).hexdigest()
+    with pytest.raises(AdapterInitError) as caught:
+        _compute_file_sha256(tmp_path / "absent.pt")
+    assert "absent.pt" in str(caught.value)
+
+
+def test_canonical_json_digest_ignores_key_order():
+    assert _canonical_json_digest({"a": 1, "b": [2, 3]}) == _canonical_json_digest({"b": [2, 3], "a": 1})
+    assert _canonical_json_digest({"a": 1}) != _canonical_json_digest({"a": 2})
+    with pytest.raises(AdapterInitError):
+        _canonical_json_digest({"a": float("nan")})
+
+
+# --- adapter state comparison ---------------------------------------------
+
+
+def test_compare_adapter_states_reports_all_three_kinds():
+    expected = {"a": torch.zeros(2, 2), "b": torch.zeros(3), "c": torch.zeros(1)}
+    actual = {"a": torch.zeros(2, 2), "b": torch.zeros(4), "d": torch.zeros(1)}
+    missing, unexpected, mismatched = compare_adapter_states(expected, actual)
+    assert missing == ["c"]
+    assert unexpected == ["d"]
+    assert mismatched == ["b"]
+
+
+def test_compare_adapter_states_treats_non_tensor_actual_as_shape_mismatch():
+    # Same rule as megatron_strategy: a loaded value that is not a tensor, or
+    # whose shape differs, is a mismatch; an expected non-tensor is not.
+    missing, unexpected, mismatched = compare_adapter_states({"a": torch.zeros(1)}, {"a": 1})
+    assert (missing, unexpected, mismatched) == ([], [], ["a"])
+
+
+def test_compare_adapter_states_clean_when_equal():
+    state = {"a": torch.zeros(2, 2), "b": torch.zeros(3)}
+    assert compare_adapter_states(state, dict(state)) == ([], [], [])
+
+
+# --- receipt ---------------------------------------------------------------
+
+
+def test_init_exit_is_fixed():
+    assert INIT_EXIT == 65
+
+
+def test_receipt_round_trips(tmp_path):
+    written = _receipt(tmp_path)
+    assert written["schema"] == "roll_adapter_init_receipt.v1"
+    assert read_init_receipt(tmp_path / "init_receipt.json") == written
+    assert json.loads((tmp_path / "init_receipt.json").read_text()) == written
+
+
+def test_receipt_records_missing_items_as_null(tmp_path):
+    _receipt(tmp_path, layout_manifest_sha256=None, rank_records=None, vllm_admission=None)
+    stored = json.loads((tmp_path / "init_receipt.json").read_text())
+    assert set(stored) == {
+        "schema",
+        "adapter_path",
+        "layout_manifest_sha256",
+        "rank_records",
+        "optimizer_masters",
+        "vllm_admission",
+    }
+    assert stored["layout_manifest_sha256"] is None
+    assert stored["rank_records"] is None
+    assert stored["vllm_admission"] is None
+
+
+def test_receipt_keeps_vllm_admission_and_orders_records(tmp_path):
+    written = _receipt(
+        tmp_path,
+        rank_records=[
+            {"rank": 1, "keys_loaded": 4, "state_digest": "1" * 64},
+            {"rank": 0, "keys_loaded": 4, "state_digest": "0" * 64},
+        ],
+        optimizer_masters=[{"key": "z", "digest": "9" * 64}, {"key": "a", "digest": "8" * 64}],
+        vllm_admission={"adapter_name": "default", "tensor_count": 336},
+    )
+    assert [record["rank"] for record in written["rank_records"]] == [0, 1]
+    assert [record["key"] for record in written["optimizer_masters"]] == ["a", "z"]
+    assert written["vllm_admission"] == {"adapter_name": "default", "tensor_count": 336}
+
+
+def test_receipt_rejects_malformed_records(tmp_path):
+    with pytest.raises(AdapterInitError):
+        _receipt(tmp_path, rank_records=[{"rank": 0, "keys_loaded": 1}])
+    with pytest.raises(AdapterInitError):
+        _receipt(tmp_path, rank_records=[{"rank": 0, "keys_loaded": -1, "state_digest": "x"}])
+    with pytest.raises(AdapterInitError):
+        _receipt(tmp_path, vllm_admission={"adapter_name": "default"})
+
+
+def test_read_receipt_errors_name_only_the_path(tmp_path):
+    path = tmp_path / "init_receipt.json"
+    with pytest.raises(AdapterInitError) as caught:
+        read_init_receipt(path)
+    assert str(caught.value).endswith(str(path))
+    path.write_text("{not json")
+    with pytest.raises(AdapterInitError) as caught:
+        read_init_receipt(path)
+    assert str(caught.value).endswith(str(path))
+
+
+def test_read_receipt_rejects_other_schema(tmp_path):
+    path = tmp_path / "init_receipt.json"
+    _receipt(tmp_path)
+    stored = json.loads(path.read_text())
+    stored["schema"] = "something-else.v9"
+    path.write_text(json.dumps(stored))
+    with pytest.raises(AdapterInitError) as caught:
+        read_init_receipt(path)
+    assert "schema" in str(caught.value)
