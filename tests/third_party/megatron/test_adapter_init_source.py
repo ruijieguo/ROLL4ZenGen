@@ -8,6 +8,7 @@ the failure message. The staged loader itself is written against the
 steps (layout check, shard check, load, read-back, collective agreement) on a
 fake model, which is what can run on CPU.
 """
+import inspect
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -201,6 +202,122 @@ def test_actual_layout_leaves_base_digest_null_when_not_supplied(tmp_path, monke
     layout = model_providers.actual_adapter_layout(SimpleNamespace(num_layers=24, num_moe_experts=64), model, model_args)
 
     assert layout["base"]["weights_digest"] is None
+
+
+# --- build identity: strict on the load side, lenient when saving ----------
+
+
+def _layout_model_args(tmp_path):
+    return SimpleNamespace(
+        model_name_or_path=str(_base_model_dir(tmp_path)),
+        base_weights_digest="a" * 64,
+        lora_rank=8,
+        lora_alpha=16,
+        lora_dropout=0.0,
+    )
+
+
+def test_unresolved_commit_falls_back_to_unknown_when_saving(monkeypatch):
+    def _no_commit(*_args, **_kwargs):
+        raise OSError("no git here")
+
+    monkeypatch.delenv("ROLL_COMMIT", raising=False)
+    monkeypatch.setattr(model_providers.subprocess, "run", _no_commit)
+
+    assert model_providers._resolve_roll_commit() == "unknown"
+
+
+def test_unresolved_commit_raises_when_checking_an_init_load(monkeypatch):
+    def _no_commit(*_args, **_kwargs):
+        raise OSError("no git here")
+
+    monkeypatch.delenv("ROLL_COMMIT", raising=False)
+    monkeypatch.setattr(model_providers.subprocess, "run", _no_commit)
+
+    with pytest.raises(AdapterInitError) as caught:
+        model_providers._resolve_roll_commit(strict=True)
+
+    message = str(caught.value)
+    assert "ROLL_COMMIT" in message
+    assert "git rev-parse" in message
+
+
+def test_unresolved_version_falls_back_to_unknown_when_saving():
+    assert model_providers._unresolved_build_identity("mcore_adapter/pyproject.toml", strict=False) == "unknown"
+
+
+def test_unresolved_version_raises_when_checking_an_init_load(tmp_path, monkeypatch):
+    _stub_mpu(monkeypatch)
+    model = _fake_peft_model(["decoder.layers.0.self_attention.linear_qkv"])
+    monkeypatch.setattr(
+        model_providers,
+        "_resolve_mcore_adapter_version",
+        lambda strict=False: model_providers._unresolved_build_identity("mcore_adapter/pyproject.toml", strict),
+    )
+
+    with pytest.raises(AdapterInitError) as caught:
+        model_providers.actual_adapter_layout(
+            SimpleNamespace(num_layers=24, num_moe_experts=64),
+            model,
+            _layout_model_args(tmp_path),
+            strict_build_identity=True,
+        )
+
+    assert "mcore_adapter/pyproject.toml" in str(caught.value)
+
+
+def test_layout_strictness_is_opt_in(tmp_path, monkeypatch):
+    _stub_mpu(monkeypatch)
+    model = _fake_peft_model(["decoder.layers.0.self_attention.linear_qkv"])
+    monkeypatch.setattr(
+        model_providers,
+        "_resolve_mcore_adapter_version",
+        lambda strict=False: model_providers._unresolved_build_identity("mcore_adapter/pyproject.toml", strict),
+    )
+
+    layout = model_providers.actual_adapter_layout(
+        SimpleNamespace(num_layers=24, num_moe_experts=64), model, _layout_model_args(tmp_path)
+    )
+
+    assert layout["build"]["mcore_adapter_version"] == "unknown"
+
+
+# --- adapter init needs LoRA targets ---------------------------------------
+
+
+def test_adapter_init_without_lora_targets_is_refused():
+    model_args = SimpleNamespace(adapter_name_or_path="/some/inits/abcd", lora_target=None)
+
+    with pytest.raises(AdapterInitError) as caught:
+        model_providers._require_lora_targets_for_adapter_init(model_args, True)
+
+    message = str(caught.value)
+    assert "LoRA targets" in message
+    assert "adapter_name_or_path" in message
+    assert "configuration.lora_target" in message
+    assert "/some/inits/abcd" not in message
+
+
+def test_adapter_init_accepts_configured_lora_targets():
+    model_args = SimpleNamespace(adapter_name_or_path="/some/inits/abcd", lora_target=["linear_qkv"])
+
+    model_providers._require_lora_targets_for_adapter_init(model_args, True)
+
+
+def test_adapter_init_gate_ignores_non_trainable_and_baseline_runs():
+    no_targets = SimpleNamespace(adapter_name_or_path="/some/inits/abcd", lora_target=None)
+    no_adapter = SimpleNamespace(adapter_name_or_path=None, lora_target=None)
+
+    model_providers._require_lora_targets_for_adapter_init(no_targets, False)
+    model_providers._require_lora_targets_for_adapter_init(no_adapter, True)
+
+
+def test_load_path_asks_for_the_strict_build_identity():
+    """The init load must not accept an unresolvable build identity."""
+    source = inspect.getsource(model_providers.load_adapter_into_model)
+
+    assert "strict_build_identity=True" in source
+    assert "actual_adapter_layout(" in source
 
 
 # --- failure message -------------------------------------------------------

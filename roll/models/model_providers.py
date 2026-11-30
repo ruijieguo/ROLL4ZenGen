@@ -287,16 +287,23 @@ def _load_checkpoint_state(checkpoint_dir: str) -> Mapping[str, Any]:
     return load_state_dict_from_checkpoint(checkpoint_dir)
 
 
-def _resolve_roll_commit() -> str:
+_ROLL_COMMIT_SOURCES = "the ROLL_COMMIT environment variable or git rev-parse HEAD in the ROLL checkout"
+_MCORE_ADAPTER_VERSION_SOURCES = (
+    "the mcore-adapter/mcore_adapter distribution metadata or mcore_adapter/pyproject.toml"
+)
+
+
+def _resolve_roll_commit(strict: bool = False) -> str:
     """Identify the ROLL checkout this process runs from.
 
     ``ROLL_COMMIT`` wins when the deployment tells us; otherwise ask git. Both
     the save side (strategy) and this load side call this same function, so the
-    two layouts agree even when the value falls back to ``"unknown"``. The
-    agreement is deliberate but weak: ``"unknown"`` is a compatibility field
-    too, so a deployment that leaves both sources empty makes ``build.roll_commit``
-    stop discriminating between builds, and a mismatch that should block an
-    init load passes silently.
+    two layouts agree even when the value falls back to ``"unknown"``. That
+    fallback is fine when saving: an old checkpoint without the field is
+    refused as an init source for other reasons. It is not fine when checking
+    an init load, where ``"unknown"`` on both sides would make
+    ``build.roll_commit`` agree trivially; there ``strict=True`` turns the
+    fallback into an error naming the sources that have to supply it.
     """
     value = os.environ.get("ROLL_COMMIT")
     if value and value.strip():
@@ -310,14 +317,19 @@ def _resolve_roll_commit() -> str:
             timeout=10,
         )
     except (OSError, subprocess.SubprocessError):
-        return "unknown"
+        return _unresolved_build_identity(_ROLL_COMMIT_SOURCES, strict)
     if completed.returncode == 0 and completed.stdout.strip():
         return completed.stdout.strip()
-    return "unknown"
+    return _unresolved_build_identity(_ROLL_COMMIT_SOURCES, strict)
 
 
-def _resolve_mcore_adapter_version() -> str:
-    """Version string of the mcore_adapter build in use, or ``"unknown"``."""
+def _resolve_mcore_adapter_version(strict: bool = False) -> str:
+    """Version string of the mcore_adapter build in use, or ``"unknown"``.
+
+    Same split as :func:`_resolve_roll_commit`: the save side records
+    ``"unknown"`` when nothing resolves, the init load side (``strict=True``)
+    refuses, because an identity both sides cannot resolve compares equal.
+    """
     from importlib import metadata
 
     for distribution in ("mcore-adapter", "mcore_adapter"):
@@ -334,7 +346,23 @@ def _resolve_mcore_adapter_version() -> str:
                     return line.split("=", 1)[1].strip().strip('"').strip("'")
     except OSError:
         pass
-    return "unknown"
+    return _unresolved_build_identity(_MCORE_ADAPTER_VERSION_SOURCES, strict)
+
+
+def _unresolved_build_identity(sources: str, strict: bool) -> str:
+    """Value for a build identity that could not be resolved.
+
+    ``"unknown"`` when saving; an error when the value is needed to check an
+    init load, so an unresolvable identity cannot pass the layout comparison by
+    agreeing on ``"unknown"`` on both sides. ``sources`` names where the value
+    comes from, never a value, so the message is the same on every run.
+    """
+    if not strict:
+        return "unknown"
+    raise AdapterInitError(
+        f"cannot describe this build's adapter layout: no build identity resolved from {sources}; "
+        f"provide it before initializing from an adapter"
+    )
 
 
 def _hash_present_files(directory: str, names: Sequence[str]) -> Dict[str, str]:
@@ -434,6 +462,7 @@ def actual_adapter_layout(
     config,
     model: "torch.nn.Module",
     model_args: "ModelArguments",
+    strict_build_identity: bool = False,
 ) -> Dict[str, Any]:
     """Describe this process's resolved build as an ``adapter_layout.json`` payload.
 
@@ -443,6 +472,15 @@ def actual_adapter_layout(
     weight digest from ``model_args``, and the identities from the files on
     disk. ``base_weights_digest`` is never computed here, because hashing the
     full base takes minutes on every rank.
+
+    ``strict_build_identity`` separates the two callers. The strategy saves
+    with it off, so an unresolvable ROLL commit or mcore_adapter version is
+    recorded as ``"unknown"``. The init load passes it on, so the same
+    unresolvable values raise instead of comparing equal on both sides.
+
+    Targets are read from ``models[0]``: the P3 templates
+    (``sft_lora.yaml``, ``rlvr_lora.yaml``) are PP1, so that entry is the
+    whole model; a PP>1 build would need every pipeline chunk aggregated.
 
     The strategy side (checkpoint save) calls this same function so that the
     manifest it writes and the manifest a later run compares against are
@@ -476,8 +514,8 @@ def actual_adapter_layout(
     hyperconnection_targets = [name for name in target_modules if name.rsplit(".", 1)[-1] in _HYPERCONNECTION_TARGETS]
 
     return build_adapter_layout(
-        roll_commit=_resolve_roll_commit(),
-        mcore_adapter_version=_resolve_mcore_adapter_version(),
+        roll_commit=_resolve_roll_commit(strict=strict_build_identity),
+        mcore_adapter_version=_resolve_mcore_adapter_version(strict=strict_build_identity),
         base_config_sha256=_compute_file_sha256(hf_config),
         base_weights_digest=model_args.base_weights_digest,
         tokenizer_files=_hash_present_files(base_model_dir, _TOKENIZER_FILE_NAMES),
@@ -611,7 +649,7 @@ def load_adapter_into_model(model, model_args: "ModelArguments", config) -> Dict
         layout_path, shard_dir, package_path = resolve_adapter_init_paths(adapter_path)
         expected_layout = read_layout(layout_path)
         manifest_digest = layout_digest(expected_layout)
-        actual_layout = actual_adapter_layout(config, model, model_args)
+        actual_layout = actual_adapter_layout(config, model, model_args, strict_build_identity=True)
         differences = compare_layouts(expected_layout, actual_layout)
         if differences:
             raise AdapterInitError(
@@ -1014,6 +1052,25 @@ def default_diffusion_model_provider(
     return model
 
 
+def _require_lora_targets_for_adapter_init(model_args: "ModelArguments", is_trainable) -> None:
+    """Refuse an adapter-initialized start that has no LoRA branch to load into.
+
+    The Megatron actor provider loads an existing adapter only inside its LoRA
+    branch. A config that names an adapter but leaves ``lora_target`` unset
+    would take the ``freeze_model`` path instead and train the base model from
+    scratch, so this is a contradiction that must fail loudly.
+    """
+    if model_args.adapter_name_or_path is None or not is_trainable:
+        return
+    if model_args.lora_target is not None:
+        return
+    raise AdapterInitError(
+        "initializing from an existing adapter needs LoRA targets: model_args.adapter_name_or_path is set "
+        "but model_args.lora_target is not; set lora_target in the config (configuration.lora_target), "
+        "or drop adapter_name_or_path"
+    )
+
+
 def default_actor_model_provider(
     tokenizer: "PreTrainedTokenizer",
     model_args: "ModelArguments",
@@ -1039,6 +1096,7 @@ def default_actor_model_provider(
             model.eval()
             for param in model.parameters():
                 param.requires_grad = False
+        _require_lora_targets_for_adapter_init(model_args, is_trainable)
         if model_args.lora_target is None:
             freeze_model(model, model_args)
             freeze_model_contains(model, model_args)
