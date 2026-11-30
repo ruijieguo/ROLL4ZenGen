@@ -60,6 +60,7 @@ from roll.distributed.executor.worker import Worker
 from roll.distributed.scheduler.protocol import DataProto
 from roll.distributed.strategy.strategy import InferenceStrategy, TrainStrategy
 from roll.models.model_providers import (
+    ADAPTER_INIT_STATE_ATTR as _ADAPTER_INIT_STATE_ATTR,
     actual_adapter_layout,
     default_processor_provider,
     default_tokenizer_provider,
@@ -139,9 +140,6 @@ def _to_megatron_include(include):
         return list(MegatronOffloadStateType)
     return [_INCLUDE_MAP[s] for s in include if s in _INCLUDE_MAP]
 
-
-_ADAPTER_INIT_STATE_ATTR = "_adapter_init_state"
-"""Attribute the model provider sets after a successful adapter load (R2)."""
 
 def _optimizer_master_pairs(optimizer: Any) -> Dict[int, torch.Tensor]:
     """Map ``id(model parameter)`` to that parameter's fp32 optimizer master copy.
