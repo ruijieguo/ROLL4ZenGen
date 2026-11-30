@@ -5,6 +5,7 @@ with ``mp.spawn`` and a file:// rendezvous, matching
 ``test_strategy_checkpoint_collective_errors.py``.
 """
 import json
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -19,6 +20,7 @@ from roll.utils.adapter_init import (
     _compute_file_sha256,
     _compute_state_digest,
     _compute_tensor_digest,
+    agree_on_errors,
     build_adapter_layout,
     compare_adapter_states,
     compare_layouts,
@@ -297,3 +299,57 @@ def test_compare_layouts_reports_type_changes_and_extra_keys():
     actual["peft"]["lora_rank"] = "64"
     assert compare_layouts(_layout(), actual) == ["build.extra", "peft.lora_rank"]
 
+
+
+# --- collectives -----------------------------------------------------------
+
+
+def test_agree_on_errors_requires_a_process_group():
+    assert not dist.is_initialized()
+    with pytest.raises(AdapterInitError) as caught:
+        agree_on_errors(None, {"rank": 0})
+    assert "called without a process group" in str(caught.value)
+
+
+def _collective_worker(rank, directory, mode):
+    dist.init_process_group(
+        "gloo",
+        init_method=(Path(directory) / "rendezvous").as_uri(),
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=60),
+    )
+    try:
+        if mode == "one_rank_fails":
+            # Rank 1 reports a failure; rank 0 succeeds. Both must see rank 1's
+            # error, and both payload slots must survive the gather.
+            local_error = AdapterInitError("shard unreadable") if rank == 1 else None
+            errors, payloads = agree_on_errors(local_error, {"rank": rank, "keys": 4})
+            assert errors == ["rank 1: AdapterInitError: shard unreadable"], errors
+            assert payloads == [{"rank": 0, "keys": 4}, {"rank": 1, "keys": 4}], payloads
+            # A second call must still line up: the first one left no rank behind.
+            errors, payloads = agree_on_errors(None, rank)
+            assert errors == [] and payloads == [0, 1], (errors, payloads)
+        else:
+            # Each rank compares its own layout against a shared reference and
+            # reports its field paths; the union is what the caller fails on.
+            reference = _layout()
+            local_layout = _layout(lora_rank=32) if rank == 1 else _layout()
+            differences = compare_layouts(reference, local_layout)
+            message = ", ".join(differences)
+            errors, payloads = agree_on_errors(None if not differences else message, differences)
+            assert errors == ["rank 1: peft.lora_rank"], errors
+            with pytest.raises(AdapterInitError):
+                if errors:
+                    raise AdapterInitError("layout mismatch: " + "; ".join(errors))
+            collected = sorted({path for paths in payloads for path in paths})
+            assert collected == ["peft.lora_rank"], collected
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="requires CPU Gloo")
+@pytest.mark.parametrize("mode", ["one_rank_fails", "layout_differences"])
+def test_collective_agreement_spans_both_ranks(tmp_path, mode):
+    mp.spawn(_collective_worker, args=(str(tmp_path), mode), nprocs=2, join=True)

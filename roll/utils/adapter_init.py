@@ -37,6 +37,7 @@ import tempfile
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import torch
+import torch.distributed as dist
 
 
 INIT_EXIT = 65
@@ -605,3 +606,55 @@ def compare_layouts(expected: Mapping[str, Any], actual: Mapping[str, Any]) -> L
     _walk_layout(dict(expected), dict(actual), "", differences)
     return sorted(differences)
 
+
+
+# ---------------------------------------------------------------------------
+# Collective agreement
+# ---------------------------------------------------------------------------
+
+
+def require_process_group() -> None:
+    """Raise ``AdapterInitError`` unless a distributed process group is up."""
+    if not (dist.is_available() and dist.is_initialized()):
+        raise AdapterInitError("agree_on_errors called without a process group")
+
+
+def _describe_error(error: Any) -> str:
+    if isinstance(error, str):
+        return error
+    return f"{type(error).__name__}: {error}"
+
+
+def agree_on_errors(
+    local_error: Optional[Any],
+    local_payload: Optional[Any] = None,
+) -> Tuple[List[str], List[Any]]:
+    """All-gather every rank's error and payload, and return both.
+
+    ``local_error`` is ``None`` on a rank that succeeded, or an exception or
+    message string on a rank that failed. ``local_payload`` is any picklable
+    success value (digests, the local layout, a count). The return is
+    ``(errors, payloads)``: ``errors`` holds one ``"rank <r>: <text>"`` line per
+    failing rank, in rank order, and is empty only when every rank succeeded;
+    ``payloads`` is the per-rank payload in rank order, so index ``r`` belongs to
+    rank ``r`` and ``payloads`` has ``world_size`` entries whether or not any
+    rank failed.
+
+    Callers decide what to do with the result, which keeps the failure policy in
+    one place per call site: adapter loading runs every rank, then raises
+    ``AdapterInitError`` when ``errors`` is non-empty, so one bad rank stops all
+    of them. The call itself never raises for a rank's failure; it only raises
+    ``AdapterInitError`` when no process group is initialized, because silently
+    returning the local value would let a single rank proceed alone.
+
+    Both all-gathers run unconditionally on every rank, before anyone inspects
+    the result, so a rank that failed with an exception still reaches the
+    collective and no rank blocks at the next one.
+    """
+    require_process_group()
+    gathered_errors: List[Any] = [None] * dist.get_world_size()
+    gathered_payloads: List[Any] = [None] * dist.get_world_size()
+    dist.all_gather_object(gathered_errors, None if local_error is None else _describe_error(local_error))
+    dist.all_gather_object(gathered_payloads, local_payload)
+    errors = [f"rank {rank}: {error}" for rank, error in enumerate(gathered_errors) if error]
+    return errors, gathered_payloads
