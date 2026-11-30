@@ -292,7 +292,11 @@ def _resolve_roll_commit() -> str:
 
     ``ROLL_COMMIT`` wins when the deployment tells us; otherwise ask git. Both
     the save side (strategy) and this load side call this same function, so the
-    two layouts agree even when the value falls back to ``"unknown"``.
+    two layouts agree even when the value falls back to ``"unknown"``. The
+    agreement is deliberate but weak: ``"unknown"`` is a compatibility field
+    too, so a deployment that leaves both sources empty makes ``build.roll_commit``
+    stop discriminating between builds, and a mismatch that should block an
+    init load passes silently.
     """
     value = os.environ.get("ROLL_COMMIT")
     if value and value.strip():
