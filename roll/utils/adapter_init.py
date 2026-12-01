@@ -250,7 +250,7 @@ def load_adapter_state(
         raise AdapterInitError(f"no adapter keys for '{adapter_name}' on the model")
     if collisions:
         raise AdapterInitError(
-            f"adapter keys of the model are ambiguous once the adapter name is removed: {sorted(collisions)[:limit]}"
+            f"adapter keys of the model are ambiguous once the adapter name is removed: {sorted(set(collisions))[:limit]}"
         )
 
     expected = {saved_key: destinations[model_key] for saved_key, model_key in model_keys.items()}

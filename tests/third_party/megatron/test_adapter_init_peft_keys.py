@@ -8,7 +8,8 @@ name contains ``weight`` (the hyper-connection targets
 ends up under a key the model does not have, and its value is dropped by the
 non-strict load. These tests drive ``load_adapter_state``, the function
 ``load_adapter_into_model`` loads through, on a small CPU model with the same
-module names; they need only torch and peft.
+module names; they need only torch and peft, except the last one, a single-rank
+integration test that also needs ray and transformers and is skipped without them.
 
 The tests assert what the new path must do, not that PEFT is broken, so they
 run unchanged under any PEFT version. On PEFT 0.12.0 (the version ROLL pins)
@@ -227,6 +228,25 @@ def test_a_model_without_the_named_adapter_is_refused():
     assert "no adapter keys for 'other'" in _refused(model, {}, adapter_name="other")
 
 
+def test_two_model_keys_that_map_to_one_saved_key_are_refused():
+    """``x.lora_A.default.weight`` and ``x.modules_to_save.default.lora_A.weight`` both save as ``x.lora_A.weight``."""
+    inner = nn.Module()
+    inner.lora_A = nn.ModuleDict({ADAPTER: nn.Linear(2, 2, bias=False)})
+    inner.modules_to_save = nn.ModuleDict({ADAPTER: nn.Module()})
+    inner.modules_to_save[ADAPTER].lora_A = nn.Linear(2, 2, bias=False)
+    target = nn.Module()
+    target.x = inner
+    model = nn.Module()
+    model.base_model = nn.Module()
+    model.base_model.model = target
+    shard = {"x.lora_A.weight": torch.zeros(2, 2)}
+
+    message = _refused(model, shard)
+
+    assert "ambiguous" in message
+    assert "x.lora_A.weight" in message
+
+
 def test_a_mapped_key_the_model_drops_while_loading_is_reported():
     """A load pre-hook that swallows a value: the key comes back as missing after the load."""
     model = _build(ALL_TARGETS)
@@ -422,7 +442,7 @@ def test_load_adapter_into_model_loads_through_the_real_key_mapping(tmp_path, mo
     """
     try:
         from roll.models import model_providers
-    except Exception as exc:  # pragma: no cover - environment dependent
+    except ImportError as exc:  # pragma: no cover - environment dependent
         pytest.skip(f"roll.models.model_providers imports ray and transformers at module scope: {exc}")
     import os
     from types import SimpleNamespace
@@ -455,6 +475,8 @@ def test_load_adapter_into_model_loads_through_the_real_key_mapping(tmp_path, mo
     receipt = tmp_path / "init_receipt.json"
     model_args = SimpleNamespace(adapter_name_or_path=str(package), init_receipt_path=str(receipt))
 
+    if dist.is_initialized():
+        pytest.skip("a default process group already exists; this test starts its own single-rank gloo group")
     dist.init_process_group("gloo", init_method=f"file://{tmp_path / 'rdzv'}", rank=0, world_size=1)
     try:
         state = model_providers.load_adapter_into_model(SimpleNamespace(models=[model]), model_args, None)
