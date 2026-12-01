@@ -274,3 +274,48 @@ def test_mapping_covers_exactly_the_keys_peft_saves():
     assert _saved_adapter_key("output_layer.modules_to_save.default.weight", ADAPTER) == "output_layer.weight"
     # ``lora_embedding_A/B`` are parameter dicts: the adapter name is the last segment.
     assert _saved_adapter_key("embedding.lora_embedding_A.default", ADAPTER) == "embedding.lora_embedding_A"
+
+
+def test_only_peft_lora_containers_mark_an_adapter_key():
+    from roll.utils.adapter_init import _saved_adapter_key
+
+    assert _saved_adapter_key("decoder.lora_gate.default.weight", ADAPTER) is None
+    assert _saved_adapter_key("decoder.lora_A_extra.default.weight", ADAPTER) is None
+    for container in ("lora_A", "lora_B", "lora_magnitude_vector"):
+        assert _saved_adapter_key(f"x.{container}.default.weight", ADAPTER) == f"x.{container}.weight"
+
+
+class _WithHead(_TinyGPT):
+    def __init__(self):
+        super().__init__()
+        self.output_layer = nn.Linear(8, 16, bias=True)
+
+
+def test_modules_to_save_round_trips_against_a_real_peft_model():
+    """``modules_to_save`` (ROLL's ``additional_target``) on a real ``PeftModel``, compared with PEFT's own keys."""
+    from roll.utils.adapter_init import _saved_adapter_key
+
+    def build():
+        torch.manual_seed(0)
+        config = LoraConfig(
+            r=2, lora_alpha=4, target_modules=list(ALL_TARGETS), modules_to_save=["output_layer"]
+        )
+        return get_peft_model(_WithHead(), config)
+
+    model = build()
+    saved = _saved_state(model)
+    assert {"output_layer.weight", "output_layer.bias"} <= saved.keys()
+    mapped = {
+        _saved_adapter_key(key, ADAPTER)
+        for key in model.base_model.model.state_dict()
+        if _saved_adapter_key(key, ADAPTER) is not None
+    }
+    assert sorted(mapped) == sorted(saved)
+
+    shard = _trained_values(saved)
+    load_adapter_state(model, shard, ADAPTER)
+
+    _assert_reads_back(model, shard)
+    head = model.base_model.model.output_layer
+    assert torch.equal(head.modules_to_save[ADAPTER].weight, shard["output_layer.weight"])
+    assert not torch.equal(head.original_module.weight, shard["output_layer.weight"])

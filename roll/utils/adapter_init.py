@@ -166,21 +166,35 @@ def compare_adapter_states(
 # ---------------------------------------------------------------------------
 
 
+# The per-adapter containers of a PEFT LoRA layer (``LoraLayer.adapter_layer_names``
+# plus DoRA's magnitude vector). Only a segment with one of these names, followed
+# by the adapter name, marks a LoRA key.
+_LORA_CONTAINERS = frozenset(("lora_A", "lora_B", "lora_embedding_A", "lora_embedding_B", "lora_magnitude_vector"))
+
+
 def _saved_adapter_key(model_key: str, adapter_name: str) -> Optional[str]:
     """The key ``get_peft_model_state_dict`` saves ``model_key`` under, or ``None``.
 
     Works on dot-separated segments, never on substrings: a LoRA key drops the
-    adapter-name segment that follows its ``lora_*`` container
+    adapter-name segment that follows one of ``_LORA_CONTAINERS``
     (``x.lora_A.<adapter>.weight`` -> ``x.lora_A.weight``, the same for
-    ``_extra_state`` and for the ``lora_embedding_*`` parameter dicts), and a
-    ``modules_to_save`` key drops both ``modules_to_save`` and the adapter
-    segment. Any other key is not part of the adapter.
+    ``weight0``/``weight1`` of grouped layers, ``_extra_state``, and the
+    ``lora_embedding_*`` parameter dicts, where the adapter name is the last
+    segment), and a ``modules_to_save`` key drops both ``modules_to_save`` and
+    the adapter segment. Any other key is not part of the adapter.
+
+    Known not to match what PEFT 0.12.0 saves, so ``load_adapter_state`` raises
+    on them instead of loading: a module path with a segment equal to the
+    adapter name besides the container's (PEFT's save side removes every
+    ``.<adapter>``), DoRA (ROLL's Megatron LoRA layer refuses ``use_dora``),
+    ``bias != "none"``, and embedding layers saved whole with
+    ``save_embedding_layers``.
     """
     segments = model_key.split(".")
     for index in range(len(segments) - 1):
         if segments[index + 1] != adapter_name:
             continue
-        if segments[index].startswith("lora_"):
+        if segments[index] in _LORA_CONTAINERS:
             return ".".join(segments[: index + 1] + segments[index + 2 :])
         if segments[index] == "modules_to_save":
             return ".".join(segments[:index] + segments[index + 2 :])
