@@ -54,6 +54,7 @@ _HELPERS = (
     "_optimizer_master_pairs",
     "_select_spot_check_keys",
     "_masters_match_values",
+    "_live_slice",
     "_adapter_master_records",
     "_complete_init_receipt",
     "_adapter_parameter_tensors",

@@ -141,26 +141,37 @@ def _to_megatron_include(include):
     return [_INCLUDE_MAP[s] for s in include if s in _INCLUDE_MAP]
 
 
-def _optimizer_master_pairs(optimizer: Any) -> Dict[int, torch.Tensor]:
-    """Map ``id(model parameter)`` to that parameter's fp32 optimizer master copy.
+def _optimizer_master_pairs(optimizer: Any) -> Dict[int, Tuple[torch.Tensor, Optional[torch.Tensor]]]:
+    """Map ``id(model parameter)`` to ``(fp32 master, shard view)`` on this rank.
 
-    Megatron keeps the master in one of three places depending on the wrapper,
-    and the attribute names are version sensitive, so every layout in use here
-    is accepted:
+    Under Megatron's distributed optimizer each DP rank owns only a 1-D slice
+    ``[start:end]`` of each flattened parameter, and only parameters whose
+    bucket shard intersects that rank's range appear in its groups at all. The
+    shard view is ``model_param.detach().view(-1)[start:end]``, which aliases
+    the live parameter's storage, and the master has the shard's shape. So the
+    master is paired with the shard view it was cloned from, and a parameter
+    this rank does not own has no entry. Megatron keeps the master in one of
+    three places depending on the wrapper, and the attribute names are version
+    sensitive, so every layout in use here is accepted:
 
-    * ``model_fp32_groups`` zipped with ``shard_fp32_groups`` -- adapters are
-      native fp32 parameters, so their shard view *is* the master
+    * ``model_fp32_groups`` zipped with ``shard_fp32_groups`` -- native fp32
+      parameters, whose shard view *is* the master
       (``offload_states_patch.py`` documents exactly this);
     * ``model_float16_groups`` zipped with ``shard_fp32_from_float16_groups`` --
-      a bf16 parameter and its fp32 master shard;
+      a bf16 parameter and the fp32 clone of its shard, compared with the view
+      at the same position in ``shard_float16_groups``;
     * ``param_to_fp32_param`` -- the CPU offload Hybrid optimizer's
-      shard-to-master map. Its keys are the *shard* objects, so a bf16 parameter
-      reaches its master through ``shard_float16_groups``.
+      shard-to-master map. Its keys are the shard views in
+      ``shard_float16_groups``, so a bf16 parameter reaches its master through
+      that view, and the master is compared with the same view.
+
+    Without ``shard_float16_groups`` (no distributed optimizer) the shard is
+    ``None`` and the master is compared with the whole parameter, as before.
 
     Anything else raises ``AdapterInitError`` with "optimizer master parameters
     not found" rather than silently skipping the check, per the P3 ruling.
     """
-    pairs: Dict[int, torch.Tensor] = {}
+    pairs: Dict[int, Tuple[torch.Tensor, Optional[torch.Tensor]]] = {}
     leaves = getattr(optimizer, "chained_optimizers", None) or [optimizer]
     for leaf in leaves:
         hybrid_mapping = getattr(leaf, "param_to_fp32_param", None)
@@ -176,7 +187,7 @@ def _optimizer_master_pairs(optimizer: Any) -> Dict[int, torch.Tensor]:
                 raise AdapterInitError("optimizer master parameters not found (fp32 shard count mismatch)")
             for param, master in zip(model_group, shard_group):
                 if master is not None:
-                    pairs[id(param)] = master
+                    pairs[id(param)] = (master, master)
 
         model_groups = getattr(leaf, "model_float16_groups", None) or []
         master_groups = getattr(leaf, "shard_fp32_from_float16_groups", None) or []
@@ -188,12 +199,13 @@ def _optimizer_master_pairs(optimizer: Any) -> Dict[int, torch.Tensor]:
                 raise AdapterInitError("optimizer master parameters not found (bf16 shard count mismatch)")
             for offset, param in enumerate(model_group):
                 master = masters[offset] if offset < len(masters) else None
-                if master is None and offset < len(shards):
+                shard = shards[offset] if offset < len(shards) else None
+                if master is None and shard is not None:
                     # Hybrid keys its masters by shard; the fp8 placeholder case
                     # has no shard and stays unpaired.
-                    master = hybrid_mapping.get(shards[offset])
+                    master = hybrid_mapping.get(shard)
                 if master is not None:
-                    pairs[id(param)] = master
+                    pairs[id(param)] = (master, shard)
     if not pairs:
         raise AdapterInitError("optimizer master parameters not found")
     return pairs
@@ -217,7 +229,11 @@ def _select_spot_check_keys(names: Sequence[str]) -> List[str]:
 
 
 def _masters_match_values(master: torch.Tensor, parameter: torch.Tensor) -> bool:
-    """Whether a master copy holds exactly the parameter's current values."""
+    """Whether a master copy holds exactly the parameter's current values.
+
+    ``parameter`` is whatever the master covers: the whole parameter, or the
+    slice of it this rank owns. The shapes must be equal.
+    """
     if master.shape != parameter.shape:
         return False
     # A bf16 parameter's fp32 master is its exact widening; casting back is
@@ -225,27 +241,70 @@ def _masters_match_values(master: torch.Tensor, parameter: torch.Tensor) -> bool
     return torch.equal(master.detach().to(parameter.dtype).cpu(), parameter.detach().cpu())
 
 
+def _live_slice(shard: Any, parameter: torch.Tensor) -> Optional[torch.Tensor]:
+    """The slice of the live ``parameter`` that ``shard`` views, or ``None``.
+
+    The slice is located from the shard's own storage offset rather than from
+    the distributed optimizer's range maps (``_get_model_param_range_map``,
+    ``model_param_gbuf_map``, ``gbuf_ranges``): those are private and have
+    moved between Megatron versions, while "the shard is a contiguous 1-D view
+    of the flattened parameter" is the one property every version relies on.
+    Reading the slice from the parameter itself, not from the shard object,
+    means a shard that no longer aliases the live storage cannot vouch for
+    values the model does not hold.
+    """
+    if not isinstance(shard, torch.Tensor) or shard.dim() != 1:
+        return None
+    if shard.device != parameter.device or shard.dtype != parameter.dtype or not parameter.is_contiguous():
+        return None
+    if shard.numel() > 1 and shard.stride() != (1,):
+        return None
+    if shard.untyped_storage().data_ptr() != parameter.untyped_storage().data_ptr():
+        return None
+    start = shard.storage_offset() - parameter.storage_offset()
+    if start < 0 or start + shard.numel() > parameter.numel():
+        return None
+    return parameter.detach().view(-1)[start : start + shard.numel()]
+
+
 def _adapter_master_records(
     adapter_parameters: Mapping[str, torch.Tensor], optimizer: Any
 ) -> List[Dict[str, str]]:
-    """Verify and digest the fp32 master copy of three adapter parameters.
+    """Verify and digest this rank's fp32 masters of up to three adapter parameters.
 
     ``adapter_parameters`` maps a parameter name to the live model tensor; the
-    masters come from :func:`_optimizer_master_pairs`. A master that cannot be
-    found for a selected key, or that does not hold the loaded values, is an
-    error: the whole point is to catch an optimizer built before the adapter
-    was loaded, which would leave the masters at their random init.
+    masters come from :func:`_optimizer_master_pairs`. Under the distributed
+    optimizer a rank holds masters only for the slices it owns, so the keys
+    are the first, middle, and last (sorted) among adapter parameters that
+    have a master on this rank, and each master is compared with the same
+    slice of the live parameter. A rank with no adapter master at all, a
+    shard that is not a view of the live parameter, or a master that does not
+    hold the loaded values is an error: the whole point is to catch an
+    optimizer built before the adapter was loaded, which would leave the
+    masters at their random init.
+
+    Each record is ``{key, digest}`` with the parameter name and the digest of
+    this rank's master, i.e. of its slice only.
     """
+    if not adapter_parameters:
+        raise AdapterInitError("no adapter parameters to spot check")
     pairs = _optimizer_master_pairs(optimizer)
+    owned = [name for name, parameter in adapter_parameters.items() if id(parameter) in pairs]
+    if not owned:
+        raise AdapterInitError("no adapter parameter has an fp32 master on this rank")
     records: List[Dict[str, str]] = []
-    for key in _select_spot_check_keys(list(adapter_parameters)):
+    for key in _select_spot_check_keys(owned):
         parameter = adapter_parameters[key]
-        master = pairs.get(id(parameter))
-        if master is None:
-            raise AdapterInitError(f"fp32 master copy not found for adapter parameter {key!r}")
+        master, shard = pairs[id(parameter)]
         if not isinstance(master, torch.Tensor):
             raise AdapterInitError(f"fp32 master copy for adapter parameter {key!r} is not a tensor")
-        if not _masters_match_values(master, parameter):
+        expected = parameter if shard is None else _live_slice(shard, parameter)
+        if expected is None:
+            raise AdapterInitError(
+                f"fp32 master copy of adapter parameter {key!r} is paired with a shard "
+                "that is not a view of the live parameter"
+            )
+        if not _masters_match_values(master, expected):
             raise AdapterInitError(
                 f"fp32 master copy of adapter parameter {key!r} does not hold the loaded values"
             )
@@ -2028,11 +2087,13 @@ class MegatronTrainStrategy(MegatronInferStrategy, TrainStrategy):
         """Spot-check the fp32 master copies after an adapter-initialized start.
 
         Runs only when the model carries the provider's init marker. Every rank
-        resolves and checks its own masters, then the outcomes go through
-        ``agree_on_errors`` so one failing rank stops all of them before they
-        reach the barrier at the end of ``initialize``. The receipt is a single
-        document, so rank 0 rewrites it; the marker is cleared only once the
-        whole group agreed.
+        resolves and checks its own masters, which under the distributed
+        optimizer are the slices that rank owns, against the same slices of
+        the live parameters. The outcomes go through ``agree_on_errors`` so one
+        failing rank stops all of them before they reach the barrier at the
+        end of ``initialize``. The receipt is a single document, so rank 0
+        rewrites it with its own records (keys it owns, digests of its
+        slices); the marker is cleared only once the whole group agreed.
         """
         marker = getattr(self.model, _ADAPTER_INIT_STATE_ATTR, None)
         if marker is None:
