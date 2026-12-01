@@ -31,6 +31,7 @@ from roll.utils.adapter_init import (
     compare_adapter_states,
     compare_layouts,
     layout_digest,
+    load_adapter_state,
     read_layout,
     write_init_receipt,
 )
@@ -671,7 +672,7 @@ def load_adapter_into_model(model, model_args: "ModelArguments", config) -> Dict
                 f"unexpected={unexpected[:5]}, shape_mismatch={shape_mismatched[:5]}"
             )
 
-        model.load_state_dict({adapter_name: {"model": shard}})
+        load_adapter_state(peft_model, shard, adapter_name)
 
         # Read back through the same extractor the save side uses, and require
         # every key to hold exactly what the shard provided.
