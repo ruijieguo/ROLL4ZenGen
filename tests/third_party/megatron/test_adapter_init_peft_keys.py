@@ -131,6 +131,11 @@ ALL_TARGETS = ("input_mix_weight_down", "input_mix_weight_up", "block_inject_wei
 
 
 def test_hyperconnection_lora_values_survive_loading():
+    """Values under ``weight``-named targets read back through ``load_adapter_state``.
+
+    Never skipped: it checks the new path whatever the PEFT version. On PEFT
+    0.12.0 it goes red when the old ``set_peft_model_state_dict`` is used.
+    """
     model = _build(ALL_TARGETS, extra_state_on_qkv=True)
     shard = _trained_values(_saved_state(model))
     assert f"{HYPERCONNECTION}.input_mix_weight_down.lora_A.weight" in shard
