@@ -453,8 +453,10 @@ def test_rewrite_rejects_a_master_record_without_a_digest(helpers, tmp_path):
 @pytest.mark.skip(reason="needs a real Megatron optimizer and GPU; run on the training host")
 def test_optimizer_master_check_on_a_live_distributed_optimizer():
     """The strategy runs this right after `get_megatron_optimizer` builds the
-    masters from the loaded adapter; verify on hardware that the digests match
-    the package, and that a deliberately re-initialized adapter fails."""
+    masters from the loaded adapter; verify on hardware that every rank passes
+    with the distributed optimizer, that rank 0's digests match the same
+    slices of the package tensors, and that a deliberately re-initialized
+    adapter fails."""
 
 
 # ---------------------------------------------------------------------------
