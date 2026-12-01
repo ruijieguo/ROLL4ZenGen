@@ -1,0 +1,174 @@
+"""Loading a saved LoRA shard into a fresh adapter (the ``init`` start mode).
+
+PEFT 0.12.0's ``set_peft_model_state_dict`` puts the adapter name into each key
+with ``str.replace`` on the part after the LoRA container, which for LoRA is
+``"weight"``. ``str.replace`` rewrites every occurrence, so a target whose own
+name contains ``weight`` (the hyper-connection targets
+``input_mix_weight_down``, ``input_mix_weight_up`` and ``block_inject_weight``)
+ends up under a key the model does not have, and its value is dropped by the
+non-strict load. These tests drive ``load_adapter_state``, the function
+``load_adapter_into_model`` loads through, on a small CPU model with the same
+module names; they need only torch and peft.
+"""
+
+import pytest
+
+torch = pytest.importorskip("torch")
+pytest.importorskip("peft")
+
+from peft import LoraConfig, get_peft_model, get_peft_model_state_dict  # noqa: E402
+from peft.utils import set_peft_model_state_dict  # noqa: E402
+from torch import nn  # noqa: E402
+
+from roll.utils.adapter_init import AdapterInitError, load_adapter_state  # noqa: E402
+
+
+ADAPTER = "default"
+HYPERCONNECTION = "decoder.hyper_connection_mixer.hc"
+QKV = "decoder.layers.0.self_attention.linear_qkv"
+
+
+class _ExtraStateLinear(nn.Linear):
+    """An ``nn.Linear`` that carries ``_extra_state`` the way Transformer Engine layers do."""
+
+    def __init__(self, source: nn.Linear):
+        super().__init__(source.in_features, source.out_features, bias=source.bias is not None)
+        self.load_state_dict(source.state_dict(), strict=False)
+        # Real Transformer Engine layers save an empty uint8 tensor here; two
+        # bytes make it observable whether the value reached ``set_extra_state``.
+        self.extra = torch.zeros(2, dtype=torch.uint8)
+
+    def get_extra_state(self):
+        return self.extra
+
+    def set_extra_state(self, state):
+        self.extra = state
+
+
+class _Mixer(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.input_mix_weight_down = nn.Linear(8, 4, bias=False)
+        self.input_mix_weight_up = nn.Linear(4, 8, bias=False)
+        self.block_inject_weight = nn.Linear(8, 8, bias=False)
+
+
+class _Attention(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear_qkv = nn.Linear(8, 12, bias=False)
+        self.linear_proj = nn.Linear(12, 8, bias=False)
+
+
+class _Layer(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.self_attention = _Attention()
+
+
+class _Decoder(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.hyper_connection_mixer = nn.Module()
+        self.hyper_connection_mixer.hc = _Mixer()
+        self.layers = nn.ModuleList([_Layer()])
+
+
+class _TinyGPT(nn.Module):
+    """Module paths shaped like the Megatron model the provider builds."""
+
+    def __init__(self):
+        super().__init__()
+        self.decoder = _Decoder()
+
+    def state_dict_for_save_checkpoint(self):
+        # Megatron's save-side state dict; ``PeftModel`` forwards the call here,
+        # so the saved keys are relative to this module, as in ROLL.
+        return self.state_dict()
+
+
+def _build(targets, extra_state_on_qkv=False):
+    torch.manual_seed(0)
+    model = get_peft_model(_TinyGPT(), LoraConfig(r=2, lora_alpha=4, target_modules=list(targets)))
+    if extra_state_on_qkv:
+        layer = model.base_model.model.decoder.layers[0].self_attention.linear_qkv
+        for container in (layer.lora_A, layer.lora_B):
+            container[ADAPTER] = _ExtraStateLinear(container[ADAPTER])
+    return model
+
+
+def _saved_state(model):
+    """The shard shape the save side writes (``megatron_strategy.save_checkpoint``)."""
+    return get_peft_model_state_dict(model, model.state_dict_for_save_checkpoint(), ADAPTER)
+
+
+def _trained_values(state):
+    """Values a fresh adapter cannot hold by chance: one constant per key."""
+    values = {}
+    for index, (key, value) in enumerate(sorted(state.items())):
+        fill = 0.125 * (index + 1) if value.is_floating_point() else index + 1
+        values[key] = torch.full_like(value, fill)
+    return values
+
+
+def _assert_reads_back(model, expected):
+    loaded = _saved_state(model)
+    assert sorted(loaded) == sorted(expected)
+    changed = [key for key in sorted(expected) if not torch.equal(loaded[key], expected[key])]
+    assert changed == []
+
+
+ALL_TARGETS = ("input_mix_weight_down", "input_mix_weight_up", "block_inject_weight", "linear_qkv", "linear_proj")
+
+
+def test_hyperconnection_lora_values_survive_loading():
+    model = _build(ALL_TARGETS, extra_state_on_qkv=True)
+    shard = _trained_values(_saved_state(model))
+    assert f"{HYPERCONNECTION}.input_mix_weight_down.lora_A.weight" in shard
+    assert f"{QKV}.lora_A._extra_state" in shard
+
+    load_adapter_state(model, shard, ADAPTER)
+
+    _assert_reads_back(model, shard)
+
+
+def test_targets_without_weight_in_the_name_load_as_peft_does():
+    """Keys PEFT already mapped correctly, ``_extra_state`` included, land in the same place."""
+    targets = ("linear_qkv", "linear_proj")
+    by_peft = _build(targets, extra_state_on_qkv=True)
+    by_roll = _build(targets, extra_state_on_qkv=True)
+    shard = _trained_values(_saved_state(by_peft))
+
+    set_peft_model_state_dict(by_peft.base_model.model, shard, ADAPTER)
+    load_adapter_state(by_roll, shard, ADAPTER)
+
+    peft_state = by_peft.state_dict()
+    roll_state = by_roll.state_dict()
+    assert sorted(roll_state) == sorted(peft_state)
+    assert [key for key in sorted(peft_state) if not torch.equal(roll_state[key], peft_state[key])] == []
+    qkv = by_roll.base_model.model.decoder.layers[0].self_attention.linear_qkv
+    assert torch.equal(qkv.lora_A[ADAPTER].extra, shard[f"{QKV}.lora_A._extra_state"])
+    _assert_reads_back(by_roll, shard)
+
+
+def test_a_key_the_model_does_not_have_is_refused():
+    model = _build(ALL_TARGETS)
+    shard = _trained_values(_saved_state(model))
+    stray = "decoder.layers.0.mlp.linear_fc1.lora_A.weight"
+    shard[stray] = torch.zeros(2, 8)
+
+    with pytest.raises(AdapterInitError) as caught:
+        load_adapter_state(model, shard, ADAPTER)
+
+    assert "decoder.layers.0.mlp.linear_fc1.lora_A" in str(caught.value)
+
+
+def test_a_key_missing_from_the_shard_is_refused():
+    model = _build(ALL_TARGETS)
+    shard = _trained_values(_saved_state(model))
+    del shard[f"{HYPERCONNECTION}.block_inject_weight.lora_B.weight"]
+
+    with pytest.raises(AdapterInitError) as caught:
+        load_adapter_state(model, shard, ADAPTER)
+
+    assert f"{HYPERCONNECTION}.block_inject_weight.lora_B" in str(caught.value)

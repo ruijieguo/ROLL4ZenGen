@@ -162,6 +162,22 @@ def compare_adapter_states(
 
 
 # ---------------------------------------------------------------------------
+# Adapter state loading
+# ---------------------------------------------------------------------------
+
+
+def load_adapter_state(peft_model: "torch.nn.Module", shard: Mapping[str, Any], adapter_name: str) -> None:
+    """Copy a saved adapter shard into ``peft_model`` under ``adapter_name``.
+
+    ``shard`` is in the shape ``get_peft_model_state_dict`` saves: keys are
+    relative to ``peft_model.base_model.model`` and carry no adapter name.
+    """
+    from peft.utils import set_peft_model_state_dict
+
+    set_peft_model_state_dict(peft_model.base_model.model, shard, adapter_name)
+
+
+# ---------------------------------------------------------------------------
 # Load receipt
 # ---------------------------------------------------------------------------
 

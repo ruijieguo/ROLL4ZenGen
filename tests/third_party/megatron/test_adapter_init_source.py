@@ -383,6 +383,9 @@ def _run_two_rank_loader(rank, world_size, rendezvous, package, receipt, bad_ran
         model_providers._load_checkpoint_state = lambda _directory: {"model": shard}
         model_providers.actual_adapter_layout = lambda *_args, **_kwargs: expected_layout
         model_providers._adapter_state = lambda peft_model, _name: peft_model.adapter_state()
+        model_providers.load_adapter_state = lambda peft_model, values, name: peft_model.load_state_dict(
+            {name: {"model": values}}
+        )
 
         model = _fake_virtual_model()
         model_args = SimpleNamespace(adapter_name_or_path=package, init_receipt_path=receipt)
