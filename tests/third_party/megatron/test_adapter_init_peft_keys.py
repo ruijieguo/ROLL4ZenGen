@@ -31,12 +31,13 @@ QKV = "decoder.layers.0.self_attention.linear_qkv"
 class _ExtraStateLinear(nn.Linear):
     """An ``nn.Linear`` that carries ``_extra_state`` the way Transformer Engine layers do."""
 
-    def __init__(self, source: nn.Linear):
+    def __init__(self, source: nn.Linear, extra_bytes: int = 2):
         super().__init__(source.in_features, source.out_features, bias=source.bias is not None)
         self.load_state_dict(source.state_dict(), strict=False)
-        # Real Transformer Engine layers save an empty uint8 tensor here; two
-        # bytes make it observable whether the value reached ``set_extra_state``.
-        self.extra = torch.zeros(2, dtype=torch.uint8)
+        # Real Transformer Engine layers save an empty uint8 tensor here
+        # (``extra_bytes=0``); two bytes make it observable whether a value
+        # reached ``set_extra_state``.
+        self.extra = torch.zeros(extra_bytes, dtype=torch.uint8)
 
     def get_extra_state(self):
         return self.extra
@@ -87,19 +88,20 @@ class _TinyGPT(nn.Module):
         return self.state_dict()
 
 
-def _build(targets, extra_state_on_qkv=False):
+def _build(targets, extra_state_on_qkv=False, extra_bytes=2, adapter_name=ADAPTER):
     torch.manual_seed(0)
-    model = get_peft_model(_TinyGPT(), LoraConfig(r=2, lora_alpha=4, target_modules=list(targets)))
+    config = LoraConfig(r=2, lora_alpha=4, target_modules=list(targets))
+    model = get_peft_model(_TinyGPT(), config, adapter_name=adapter_name)
     if extra_state_on_qkv:
         layer = model.base_model.model.decoder.layers[0].self_attention.linear_qkv
         for container in (layer.lora_A, layer.lora_B):
-            container[ADAPTER] = _ExtraStateLinear(container[ADAPTER])
+            container[adapter_name] = _ExtraStateLinear(container[adapter_name], extra_bytes)
     return model
 
 
-def _saved_state(model):
+def _saved_state(model, adapter_name=ADAPTER):
     """The shard shape the save side writes (``megatron_strategy.save_checkpoint``)."""
-    return get_peft_model_state_dict(model, model.state_dict_for_save_checkpoint(), ADAPTER)
+    return get_peft_model_state_dict(model, model.state_dict_for_save_checkpoint(), adapter_name)
 
 
 def _trained_values(state):
@@ -111,8 +113,8 @@ def _trained_values(state):
     return values
 
 
-def _assert_reads_back(model, expected):
-    loaded = _saved_state(model)
+def _assert_reads_back(model, expected, adapter_name=ADAPTER):
+    loaded = _saved_state(model, adapter_name)
     assert sorted(loaded) == sorted(expected)
     changed = [key for key in sorted(expected) if not torch.equal(loaded[key], expected[key])]
     assert changed == []
@@ -252,8 +254,11 @@ def test_a_mapped_key_the_model_does_not_consume_is_reported():
     assert "linear_proj.lora_A.default._extra_state" in str(caught.value)
 
 
-def test_mapping_covers_exactly_the_keys_peft_saves():
-    """Every saved key, ``_extra_state`` included, comes from one model key, and nothing else does."""
+def test_saved_key_names_match_the_peft_save_side_one_to_one():
+    """Key names only: every key PEFT saves, ``_extra_state`` included, comes from exactly one model key.
+
+    Values are not loaded here; the load tests above check them byte for byte.
+    """
     from roll.utils.adapter_init import _saved_adapter_key
 
     model = _build(ALL_TARGETS, extra_state_on_qkv=True)
@@ -319,3 +324,75 @@ def test_modules_to_save_round_trips_against_a_real_peft_model():
     head = model.base_model.model.output_layer
     assert torch.equal(head.modules_to_save[ADAPTER].weight, shard["output_layer.weight"])
     assert not torch.equal(head.original_module.weight, shard["output_layer.weight"])
+
+
+class _GroupedLinear(nn.Module):
+    """Parameters named like ``TEGroupedLinear``: ``weight0``, ``weight1``, ... (one per expert GEMM)."""
+
+    def __init__(self, in_features, out_features, num_gemms=2):
+        super().__init__()
+        self.in_features, self.out_features = in_features, out_features
+        for index in range(num_gemms):
+            self.register_parameter(f"weight{index}", nn.Parameter(torch.randn(out_features, in_features)))
+
+
+def test_grouped_weight_keys_load_byte_for_byte():
+    model = _build(ALL_TARGETS)
+    layer = model.base_model.model.decoder.hyper_connection_mixer.hc.block_inject_weight
+    for container in (layer.lora_A, layer.lora_B):
+        source = container[ADAPTER]
+        container[ADAPTER] = _GroupedLinear(source.in_features, source.out_features)
+    shard = _trained_values(_saved_state(model))
+    assert {
+        f"{HYPERCONNECTION}.block_inject_weight.lora_A.weight0",
+        f"{HYPERCONNECTION}.block_inject_weight.lora_B.weight1",
+    } <= shard.keys()
+
+    load_adapter_state(model, shard, ADAPTER)
+
+    _assert_reads_back(model, shard)
+
+
+def test_empty_uint8_extra_state_loads_like_transformer_engine_saves_it():
+    model = _build(ALL_TARGETS, extra_state_on_qkv=True, extra_bytes=0)
+    shard = _trained_values(_saved_state(model))
+    key = f"{QKV}.lora_A._extra_state"
+    assert shard[key].dtype == torch.uint8 and shard[key].numel() == 0
+    shard[key] = torch.empty(0, dtype=torch.uint8)
+
+    load_adapter_state(model, shard, ADAPTER)
+
+    _assert_reads_back(model, shard)
+    qkv = model.base_model.model.decoder.layers[0].self_attention.linear_qkv
+    assert qkv.lora_A[ADAPTER].extra is shard[key]
+
+
+def test_an_adapter_not_named_default_loads_byte_for_byte():
+    name = "zengen_round1"
+    model = _build(ALL_TARGETS, extra_state_on_qkv=True, adapter_name=name)
+    shard = _trained_values(_saved_state(model, name))
+    assert f"{HYPERCONNECTION}.input_mix_weight_down.lora_A.weight" in shard
+
+    load_adapter_state(model, shard, name)
+
+    _assert_reads_back(model, shard, name)
+    assert "no adapter keys for 'default'" in _refused(model, shard, adapter_name="default")
+
+
+def test_a_bfloat16_shard_widens_into_a_float32_adapter():
+    """``autocast_adapter_dtype`` keeps the adapter in float32 while the shard may be bfloat16.
+
+    Read-back follows ``_verify_loaded_state``: floating pairs compared after widening to float32.
+    """
+    model = _build(ALL_TARGETS)
+    shard = {
+        key: (value.to(torch.bfloat16) if value.is_floating_point() else value)
+        for key, value in _trained_values(_saved_state(model)).items()
+    }
+    shard[f"{QKV}.lora_A.weight"] = torch.full_like(shard[f"{QKV}.lora_A.weight"], 1 / 3)
+
+    load_adapter_state(model, shard, ADAPTER)
+
+    loaded = _saved_state(model)
+    assert {value.dtype for value in loaded.values()} == {torch.float32}
+    assert [key for key in sorted(shard) if not torch.equal(loaded[key], shard[key].float())] == []
