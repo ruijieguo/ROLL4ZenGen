@@ -151,27 +151,105 @@ def test_targets_without_weight_in_the_name_load_as_peft_does():
     _assert_reads_back(by_roll, shard)
 
 
-def test_a_key_the_model_does_not_have_is_refused():
+def _snapshot(model):
+    return {key: value.detach().clone() for key, value in model.state_dict().items()}
+
+
+def _assert_unchanged(model, before):
+    after = model.state_dict()
+    assert sorted(after) == sorted(before)
+    assert [key for key in sorted(before) if not torch.equal(after[key], before[key])] == []
+
+
+def _refused(model, shard, adapter_name=ADAPTER):
+    """Load, expect ``AdapterInitError``, and require that no value of the model moved."""
+    before = _snapshot(model)
+    with pytest.raises(AdapterInitError) as caught:
+        load_adapter_state(model, shard, adapter_name)
+    _assert_unchanged(model, before)
+    return str(caught.value)
+
+
+def test_a_key_the_model_does_not_have_is_refused_before_anything_is_copied():
     model = _build(ALL_TARGETS)
     shard = _trained_values(_saved_state(model))
-    stray = "decoder.layers.0.mlp.linear_fc1.lora_A.weight"
-    shard[stray] = torch.zeros(2, 8)
+    shard["decoder.layers.0.mlp.linear_fc1.lora_A.weight"] = torch.zeros(2, 8)
 
-    with pytest.raises(AdapterInitError) as caught:
-        load_adapter_state(model, shard, ADAPTER)
-
-    assert "decoder.layers.0.mlp.linear_fc1.lora_A" in str(caught.value)
+    assert "decoder.layers.0.mlp.linear_fc1.lora_A" in _refused(model, shard)
 
 
-def test_a_key_missing_from_the_shard_is_refused():
+def test_a_key_missing_from_the_shard_is_refused_before_anything_is_copied():
     model = _build(ALL_TARGETS)
     shard = _trained_values(_saved_state(model))
     del shard[f"{HYPERCONNECTION}.block_inject_weight.lora_B.weight"]
 
+    assert f"{HYPERCONNECTION}.block_inject_weight.lora_B" in _refused(model, shard)
+
+
+def test_a_shape_mismatch_is_refused_before_anything_is_copied():
+    model = _build(ALL_TARGETS)
+    shard = _trained_values(_saved_state(model))
+    key = f"{HYPERCONNECTION}.input_mix_weight_up.lora_A.weight"
+    shard[key] = torch.ones(3, 4)
+
+    message = _refused(model, shard)
+
+    assert key in message
+    assert "shape_or_type_mismatch" in message
+
+
+def test_a_value_that_is_not_a_tensor_is_refused_before_anything_is_copied():
+    model = _build(ALL_TARGETS)
+    shard = _trained_values(_saved_state(model))
+    key = f"{QKV}.lora_B.weight"
+    shard[key] = shard[key].tolist()
+
+    assert key in _refused(model, shard)
+
+
+def test_a_model_without_the_named_adapter_is_refused():
+    model = _build(ALL_TARGETS)
+
+    assert "no adapter keys for 'other'" in _refused(model, {}, adapter_name="other")
+
+
+def test_a_mapped_key_the_model_drops_while_loading_is_reported():
+    """A load pre-hook that swallows a value: the key comes back as missing after the load."""
+    model = _build(ALL_TARGETS)
+    shard = _trained_values(_saved_state(model))
+    lora_a = model.base_model.model.decoder.hyper_connection_mixer.hc.input_mix_weight_down.lora_A[ADAPTER]
+
+    def drop_weight(state_dict, prefix, *_args):
+        state_dict.pop(prefix + "weight", None)
+
+    lora_a._register_load_state_dict_pre_hook(drop_weight)
+
     with pytest.raises(AdapterInitError) as caught:
         load_adapter_state(model, shard, ADAPTER)
 
-    assert f"{HYPERCONNECTION}.block_inject_weight.lora_B" in str(caught.value)
+    assert f"{HYPERCONNECTION}.input_mix_weight_down.lora_A.{ADAPTER}.weight" in str(caught.value)
+
+
+class _ExtraStateWithoutSetter(nn.Linear):
+    """Saves ``_extra_state`` but cannot take it back, so torch reports the key as unexpected."""
+
+    def get_extra_state(self):
+        return torch.zeros(0, dtype=torch.uint8)
+
+
+def test_a_mapped_key_the_model_does_not_consume_is_reported():
+    model = _build(ALL_TARGETS)
+    layer = model.base_model.model.decoder.layers[0].self_attention.linear_proj
+    source = layer.lora_A[ADAPTER]
+    replacement = _ExtraStateWithoutSetter(source.in_features, source.out_features, bias=False)
+    replacement.load_state_dict(source.state_dict())
+    layer.lora_A[ADAPTER] = replacement
+    shard = _trained_values(_saved_state(model))
+
+    with pytest.raises(AdapterInitError) as caught:
+        load_adapter_state(model, shard, ADAPTER)
+
+    assert "linear_proj.lora_A.default._extra_state" in str(caught.value)
 
 
 def test_mapping_covers_exactly_the_keys_peft_saves():

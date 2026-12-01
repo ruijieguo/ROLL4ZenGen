@@ -190,7 +190,7 @@ def _saved_adapter_key(model_key: str, adapter_name: str) -> Optional[str]:
 def load_adapter_state(
     peft_model: "torch.nn.Module", shard: Mapping[str, Any], adapter_name: str, limit: int = 5
 ) -> None:
-    """Copy a saved adapter shard into ``peft_model`` under ``adapter_name``, every key or none.
+    """Copy a saved adapter shard into ``peft_model`` under ``adapter_name``; every key loads or this raises.
 
     ``shard`` is in the shape ``get_peft_model_state_dict`` saves: keys are
     relative to ``peft_model.base_model.model`` and carry no adapter name. This
@@ -198,43 +198,62 @@ def load_adapter_state(
     0.12.0) also rewrites a ``weight`` inside a module name such as
     ``input_mix_weight_down`` and then drops that value in a non-strict load.
 
-    The mapping is built from the model's own keys with ``_saved_adapter_key``
-    and must be one to one. The shard must provide exactly the adapter keys of
-    the model; keys outside the adapter (base weights) are the only ones left
-    untouched. Anything else raises ``AdapterInitError`` naming the first
-    ``limit`` keys, before any value is copied.
+    Checked before any value is copied, each raising ``AdapterInitError`` that
+    names the first ``limit`` keys:
+
+    * the model has at least one key of ``adapter_name``;
+    * the mapping from the model's keys (``_saved_adapter_key``) is one to one;
+    * the shard provides exactly the adapter keys of the model, no more, no less;
+    * every value whose model entry is a tensor is a tensor of the same shape
+      (the rule of ``compare_adapter_states``). The dtype may differ:
+      ``load_state_dict`` copies into the existing parameter, so a ``bfloat16``
+      shard widens into a ``float32`` adapter.
+
+    Keys outside the adapter (base weights) are not touched. Two conditions can
+    only be seen after ``load_state_dict`` returns, when some values may
+    already be copied: a mapped key the model reports as unexpected, and a
+    mapped key it reports as missing (a load pre-hook that drops it). Given the
+    checks above neither should occur; both raise.
+
+    The model's keys come from ``state_dict(keep_vars=True)``, while the save
+    side and the read-back in ``load_adapter_into_model`` use
+    ``state_dict_for_save_checkpoint()``. No model in ROLL or mcore_adapter
+    overrides the latter today, so the two key sets are the same; a model that
+    starts overriding it needs this function changed with it.
     """
     target = peft_model.base_model.model
+    destinations = target.state_dict(keep_vars=True)
     model_keys: Dict[str, str] = {}
     collisions = []
-    for model_key in target.state_dict(keep_vars=True):
+    for model_key in destinations:
         saved_key = _saved_adapter_key(model_key, adapter_name)
         if saved_key is None:
             continue
         if saved_key in model_keys:
             collisions.append(saved_key)
         model_keys[saved_key] = model_key
+    if not model_keys:
+        raise AdapterInitError(f"no adapter keys for '{adapter_name}' on the model")
     if collisions:
         raise AdapterInitError(
             f"adapter keys of the model are ambiguous once the adapter name is removed: {sorted(collisions)[:limit]}"
         )
 
-    missing = sorted(model_keys.keys() - shard.keys())
-    unexpected = sorted(shard.keys() - model_keys.keys())
-    if missing or unexpected:
+    expected = {saved_key: destinations[model_key] for saved_key, model_key in model_keys.items()}
+    missing, unexpected, shape_mismatched = compare_adapter_states(expected, shard)
+    if missing or unexpected or shape_mismatched:
         raise AdapterInitError(
-            f"adapter shard does not map onto the model's adapter '{adapter_name}': "
-            f"missing={missing[:limit]}, unexpected={unexpected[:limit]}"
+            f"adapter shard does not fit the model's adapter '{adapter_name}': missing={missing[:limit]}, "
+            f"unexpected={unexpected[:limit]}, shape_or_type_mismatch={shape_mismatched[:limit]}"
         )
 
     mapped = {model_keys[key]: value for key, value in shard.items()}
     # The same final call PEFT makes. ``strict=False`` only because the base
-    # weights are not in ``mapped``; every mapped key names an existing entry,
-    # so a key the model did not consume means the mapping is wrong.
+    # weights are not in ``mapped``.
     result = target.load_state_dict(mapped, strict=False)
-    if result.unexpected_keys:
-        not_loaded = sorted(result.unexpected_keys)[:limit]
-        raise AdapterInitError(f"adapter keys were not loaded into the model: {not_loaded}")
+    not_loaded = sorted(set(result.missing_keys) & mapped.keys()) + sorted(result.unexpected_keys)
+    if not_loaded:
+        raise AdapterInitError(f"adapter keys were not loaded into the model: {not_loaded[:limit]}")
 
 
 # ---------------------------------------------------------------------------
