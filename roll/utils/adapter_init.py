@@ -166,15 +166,75 @@ def compare_adapter_states(
 # ---------------------------------------------------------------------------
 
 
-def load_adapter_state(peft_model: "torch.nn.Module", shard: Mapping[str, Any], adapter_name: str) -> None:
-    """Copy a saved adapter shard into ``peft_model`` under ``adapter_name``.
+def _saved_adapter_key(model_key: str, adapter_name: str) -> Optional[str]:
+    """The key ``get_peft_model_state_dict`` saves ``model_key`` under, or ``None``.
+
+    Works on dot-separated segments, never on substrings: a LoRA key drops the
+    adapter-name segment that follows its ``lora_*`` container
+    (``x.lora_A.<adapter>.weight`` -> ``x.lora_A.weight``, the same for
+    ``_extra_state`` and for the ``lora_embedding_*`` parameter dicts), and a
+    ``modules_to_save`` key drops both ``modules_to_save`` and the adapter
+    segment. Any other key is not part of the adapter.
+    """
+    segments = model_key.split(".")
+    for index in range(len(segments) - 1):
+        if segments[index + 1] != adapter_name:
+            continue
+        if segments[index].startswith("lora_"):
+            return ".".join(segments[: index + 1] + segments[index + 2 :])
+        if segments[index] == "modules_to_save":
+            return ".".join(segments[:index] + segments[index + 2 :])
+    return None
+
+
+def load_adapter_state(
+    peft_model: "torch.nn.Module", shard: Mapping[str, Any], adapter_name: str, limit: int = 5
+) -> None:
+    """Copy a saved adapter shard into ``peft_model`` under ``adapter_name``, every key or none.
 
     ``shard`` is in the shape ``get_peft_model_state_dict`` saves: keys are
-    relative to ``peft_model.base_model.model`` and carry no adapter name.
-    """
-    from peft.utils import set_peft_model_state_dict
+    relative to ``peft_model.base_model.model`` and carry no adapter name. This
+    replaces PEFT's ``set_peft_model_state_dict``, whose ``str.replace`` (PEFT
+    0.12.0) also rewrites a ``weight`` inside a module name such as
+    ``input_mix_weight_down`` and then drops that value in a non-strict load.
 
-    set_peft_model_state_dict(peft_model.base_model.model, shard, adapter_name)
+    The mapping is built from the model's own keys with ``_saved_adapter_key``
+    and must be one to one. The shard must provide exactly the adapter keys of
+    the model; keys outside the adapter (base weights) are the only ones left
+    untouched. Anything else raises ``AdapterInitError`` naming the first
+    ``limit`` keys, before any value is copied.
+    """
+    target = peft_model.base_model.model
+    model_keys: Dict[str, str] = {}
+    collisions = []
+    for model_key in target.state_dict(keep_vars=True):
+        saved_key = _saved_adapter_key(model_key, adapter_name)
+        if saved_key is None:
+            continue
+        if saved_key in model_keys:
+            collisions.append(saved_key)
+        model_keys[saved_key] = model_key
+    if collisions:
+        raise AdapterInitError(
+            f"adapter keys of the model are ambiguous once the adapter name is removed: {sorted(collisions)[:limit]}"
+        )
+
+    missing = sorted(model_keys.keys() - shard.keys())
+    unexpected = sorted(shard.keys() - model_keys.keys())
+    if missing or unexpected:
+        raise AdapterInitError(
+            f"adapter shard does not map onto the model's adapter '{adapter_name}': "
+            f"missing={missing[:limit]}, unexpected={unexpected[:limit]}"
+        )
+
+    mapped = {model_keys[key]: value for key, value in shard.items()}
+    # The same final call PEFT makes. ``strict=False`` only because the base
+    # weights are not in ``mapped``; every mapped key names an existing entry,
+    # so a key the model did not consume means the mapping is wrong.
+    result = target.load_state_dict(mapped, strict=False)
+    if result.unexpected_keys:
+        not_loaded = sorted(result.unexpected_keys)[:limit]
+        raise AdapterInitError(f"adapter keys were not loaded into the model: {not_loaded}")
 
 
 # ---------------------------------------------------------------------------

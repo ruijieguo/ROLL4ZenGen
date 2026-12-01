@@ -172,3 +172,27 @@ def test_a_key_missing_from_the_shard_is_refused():
         load_adapter_state(model, shard, ADAPTER)
 
     assert f"{HYPERCONNECTION}.block_inject_weight.lora_B" in str(caught.value)
+
+
+def test_mapping_covers_exactly_the_keys_peft_saves():
+    """Every saved key, ``_extra_state`` included, comes from one model key, and nothing else does."""
+    from roll.utils.adapter_init import _saved_adapter_key
+
+    model = _build(ALL_TARGETS, extra_state_on_qkv=True)
+    saved = _saved_state(model)
+    mapped = {}
+    for model_key in model.base_model.model.state_dict():
+        saved_key = _saved_adapter_key(model_key, ADAPTER)
+        if saved_key is not None:
+            assert saved_key not in mapped
+            mapped[saved_key] = model_key
+
+    assert sorted(mapped) == sorted(saved)
+    assert mapped[f"{HYPERCONNECTION}.input_mix_weight_down.lora_A.weight"] == (
+        f"{HYPERCONNECTION}.input_mix_weight_down.lora_A.{ADAPTER}.weight"
+    )
+    assert mapped[f"{QKV}.lora_B._extra_state"] == f"{QKV}.lora_B.{ADAPTER}._extra_state"
+    assert _saved_adapter_key(f"{QKV}.base_layer.weight", ADAPTER) is None
+    assert _saved_adapter_key("output_layer.modules_to_save.default.weight", ADAPTER) == "output_layer.weight"
+    # ``lora_embedding_A/B`` are parameter dicts: the adapter name is the last segment.
+    assert _saved_adapter_key("embedding.lora_embedding_A.default", ADAPTER) == "embedding.lora_embedding_A"
