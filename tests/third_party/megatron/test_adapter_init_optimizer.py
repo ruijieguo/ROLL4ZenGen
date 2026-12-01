@@ -12,10 +12,17 @@ Against fake optimizer objects, covered here:
 * first/middle/last key selection, with fewer keys and the empty case;
 * master extraction from each optimizer layout this repo uses (native fp32
   groups, bf16 groups with fp32 masters, and the CPU-offload Hybrid's
-  shard-keyed ``param_to_fp32_param``), including chained optimizers;
+  shard-keyed ``param_to_fp32_param``), including chained optimizers, each
+  master paired with the shard view it was cloned from;
 * an optimizer exposing none of them raises ``AdapterInitError`` naming master
   parameters instead of skipping the check;
-* a master holding stale random values fails the check;
+* distributed-optimizer sharding: a rank owns a 1-D slice of some parameters
+  and nothing of others, so keys are picked only from adapter parameters with
+  a master on this rank and each master is compared with its own slice of the
+  live parameter, for the Hybrid, plain bf16, and native fp32 layouts;
+* a rank with no adapter master at all fails instead of skipping;
+* a master holding stale random values fails the check, and so does a shard
+  that is not a view of the live parameter (its values could be stale too);
 * rewriting a receipt keeps every other field and adds ``optimizer_masters``.
 
 Marked as needing hardware: the master check against a live distributed
@@ -126,32 +133,39 @@ def _hybrid_bf16(parameters, masters):
 
 
 def test_extracts_native_fp32_masters(helpers):
-    # LoRA adapters are native fp32: the shard view IS the master.
+    # LoRA adapters are native fp32: the shard view IS the master, so it is
+    # both halves of the pair.
     master = torch.ones(3)
     adapter = torch.nn.Parameter(master.clone())
     optimizer = SimpleNamespace(
         model_fp32_groups=[[adapter]], shard_fp32_groups=[[master]],
         model_float16_groups=[], shard_fp32_from_float16_groups=[],
     )
-    assert helpers["_optimizer_master_pairs"](optimizer) == {id(adapter): master}
+    pairs = helpers["_optimizer_master_pairs"](optimizer)
+    assert set(pairs) == {id(adapter)}
+    assert pairs[id(adapter)][0] is master and pairs[id(adapter)][1] is master
 
 
 def test_extracts_bf16_masters_directly(helpers):
+    # Without shard_float16_groups there is no shard view, so the master is
+    # compared with the whole parameter (the non-distributed case).
     weight = torch.nn.Parameter(torch.zeros(2, dtype=torch.bfloat16))
     master = torch.ones(2, dtype=torch.float32)
     optimizer = SimpleNamespace(
         model_float16_groups=[[weight]], shard_fp32_from_float16_groups=[[master]]
     )
-    assert helpers["_optimizer_master_pairs"](optimizer) == {id(weight): master}
+    pairs = helpers["_optimizer_master_pairs"](optimizer)
+    assert set(pairs) == {id(weight)}
+    assert pairs[id(weight)][0] is master and pairs[id(weight)][1] is None
 
 
 def test_extracts_hybrid_masters_through_their_shard(helpers):
     first, second = torch.nn.Parameter(torch.zeros(2, dtype=torch.bfloat16)), torch.nn.Parameter(torch.zeros(2, dtype=torch.bfloat16))
-    pairs = helpers["_optimizer_master_pairs"](
-        _hybrid_bf16([first, second], [torch.ones(2), torch.full((2,), 2.0)])
-    )
-    assert pairs[id(first)].tolist() == [1.0, 1.0]
-    assert pairs[id(second)].tolist() == [2.0, 2.0]
+    optimizer = _hybrid_bf16([first, second], [torch.ones(2), torch.full((2,), 2.0)])
+    pairs = helpers["_optimizer_master_pairs"](optimizer)
+    assert pairs[id(first)][0].tolist() == [1.0, 1.0]
+    assert pairs[id(second)][0].tolist() == [2.0, 2.0]
+    assert pairs[id(first)][1] is optimizer.shard_float16_groups[0][0]
 
 
 def test_skips_slots_without_a_master(helpers):
@@ -160,7 +174,7 @@ def test_skips_slots_without_a_master(helpers):
     optimizer = SimpleNamespace(
         model_float16_groups=[[fp8, weight]], shard_fp32_from_float16_groups=[[None, torch.ones(2)]]
     )
-    assert helpers["_optimizer_master_pairs"](optimizer) == {id(weight): helpers["_optimizer_master_pairs"](optimizer)[id(weight)]}
+    assert set(helpers["_optimizer_master_pairs"](optimizer)) == {id(weight)}
 
 
 def test_walks_chained_optimizers(helpers):
@@ -202,11 +216,12 @@ def test_records_cover_three_keys_and_use_master_digests(helpers):
         for index in range(3)
     }
     values = list(parameters.values())
+    # Megatron's masters are 1-D: the fp32 clone of the flattened shard.
     records = helpers["_adapter_master_records"](
-        parameters, _hybrid_bf16(values, [value.detach().clone().float() for value in values])
+        parameters, _hybrid_bf16(values, [value.detach().view(-1).clone().float() for value in values])
     )
     assert [record["key"] for record in records] == sorted(parameters)
-    first_master = values[0].detach().float()
+    first_master = values[0].detach().view(-1).float()
     assert records[0]["digest"] == _tensor_digest_helper(first_master)
 
 
@@ -214,18 +229,132 @@ def test_fails_when_a_master_holds_stale_random_values(helpers):
     # The failure this check exists for: an optimizer built before the adapter
     # load keeps its random init instead of the loaded tensors.
     parameter = torch.nn.Parameter(torch.full((2, 3), 0.5, dtype=torch.bfloat16))
-    stale = torch.full((2, 3), -1.0)
+    stale = torch.full((6,), -1.0)
     with pytest.raises(AdapterInitError, match="does not hold the loaded values"):
         helpers["_adapter_master_records"]({"only.key": parameter}, _hybrid_bf16([parameter], [stale]))
 
 
-def test_fails_when_a_selected_key_has_no_master(helpers):
+def test_a_key_without_a_master_on_this_rank_is_not_selected(helpers):
+    # Under the distributed optimizer another rank owns ``a.first``; this rank
+    # checks only what it holds.
     checked = torch.nn.Parameter(torch.zeros(2, dtype=torch.bfloat16))
     unchecked = torch.nn.Parameter(torch.zeros(2, dtype=torch.bfloat16))
-    with pytest.raises(AdapterInitError, match="fp32 master copy not found"):
-        helpers["_adapter_master_records"](
-            {"a.first": unchecked, "b.last": checked}, _hybrid_bf16([checked], [checked.detach().clone().float()])
-        )
+    records = helpers["_adapter_master_records"](
+        {"a.first": unchecked, "b.last": checked},
+        _hybrid_bf16([checked], [checked.detach().view(-1).clone().float()]),
+    )
+    assert [record["key"] for record in records] == ["b.last"]
+
+
+# ---------------------------------------------------------------------------
+# fp32 master copies: distributed-optimizer shards
+# ---------------------------------------------------------------------------
+#
+# Megatron's DistributedOptimizer (``_build_model_and_main_param_groups``)
+# lists a parameter on a rank only if that rank's bucket shard intersects it,
+# and then holds ``model_param.detach().view(-1)[start:end]`` as the shard and,
+# for bf16, an fp32 clone of that slice as the master. The fakes below build
+# exactly that: one owned slice of the first parameter, nothing of the second.
+
+_OWNED = "decoder.layers.0.mlp.lora_A.weight"
+_FOREIGN = "decoder.layers.1.mlp.lora_B.weight"
+_SLICE = (2, 9)
+
+
+def _sharded_adapters(dtype):
+    generator = torch.Generator().manual_seed(7)
+    return {
+        _OWNED: torch.nn.Parameter(torch.randn(4, 3, generator=generator).to(dtype)),
+        _FOREIGN: torch.nn.Parameter(torch.randn(3, 4, generator=generator).to(dtype)),
+    }
+
+
+def _owned_shard(parameters):
+    start, end = _SLICE
+    return parameters[_OWNED].detach().view(-1)[start:end]
+
+
+def _hybrid_owning_a_slice(parameters, master=None):
+    """Precision-aware Hybrid: no direct master, ``param_to_fp32_param`` keyed by the shard."""
+    shard = _owned_shard(parameters)
+    optimizer = SimpleNamespace(
+        model_float16_groups=[[parameters[_OWNED]]],
+        shard_float16_groups=[[shard]],
+        shard_fp32_from_float16_groups=[[None]],
+        optimizer=SimpleNamespace(
+            param_to_fp32_param={shard: shard.clone().float() if master is None else master}
+        ),
+    )
+    return optimizer, shard
+
+
+def test_hybrid_shard_checks_only_the_owned_slice(helpers):
+    parameters = _sharded_adapters(torch.bfloat16)
+    optimizer, shard = _hybrid_owning_a_slice(parameters)
+    records = helpers["_adapter_master_records"](parameters, optimizer)
+    assert [record["key"] for record in records] == [_OWNED]
+    master = optimizer.optimizer.param_to_fp32_param[shard]
+    assert records[0]["digest"] == _tensor_digest_helper(master)
+
+
+def test_hybrid_shard_with_stale_master_values_fails(helpers):
+    parameters = _sharded_adapters(torch.bfloat16)
+    start, end = _SLICE
+    stale = torch.randn(end - start, generator=torch.Generator().manual_seed(99))
+    optimizer, _ = _hybrid_owning_a_slice(parameters, master=stale)
+    with pytest.raises(AdapterInitError, match="does not hold the loaded values"):
+        helpers["_adapter_master_records"](parameters, optimizer)
+
+
+def test_a_rank_without_any_adapter_master_fails(helpers):
+    # This rank's bucket shards hold masters, just none for an adapter
+    # parameter; skipping would leave the receipt without evidence.
+    parameters = _sharded_adapters(torch.bfloat16)
+    other = torch.nn.Parameter(torch.zeros(4, dtype=torch.bfloat16))
+    shard = other.detach().view(-1)[:2]
+    optimizer = SimpleNamespace(
+        model_float16_groups=[[other]], shard_float16_groups=[[shard]],
+        shard_fp32_from_float16_groups=[[shard.clone().float()]],
+    )
+    with pytest.raises(AdapterInitError, match="no adapter parameter has an fp32 master on this rank"):
+        helpers["_adapter_master_records"](parameters, optimizer)
+
+
+def test_plain_bf16_shard_master_passes(helpers):
+    parameters = _sharded_adapters(torch.bfloat16)
+    shard = _owned_shard(parameters)
+    master = shard.clone().float()
+    optimizer = SimpleNamespace(
+        model_float16_groups=[[parameters[_OWNED]]],
+        shard_float16_groups=[[shard]],
+        shard_fp32_from_float16_groups=[[master]],
+    )
+    records = helpers["_adapter_master_records"](parameters, optimizer)
+    assert records == [{"key": _OWNED, "digest": _tensor_digest_helper(master)}]
+
+
+def test_native_fp32_shard_view_is_the_master(helpers):
+    parameters = _sharded_adapters(torch.float32)
+    shard = _owned_shard(parameters)
+    optimizer = SimpleNamespace(model_fp32_groups=[[parameters[_OWNED]]], shard_fp32_groups=[[shard]])
+    records = helpers["_adapter_master_records"](parameters, optimizer)
+    assert records == [{"key": _OWNED, "digest": _tensor_digest_helper(shard)}]
+
+
+def test_a_shard_that_is_not_a_view_of_the_live_parameter_fails(helpers):
+    # If the parameter's storage were swapped after the optimizer was built,
+    # the shard and a stale master would agree with each other and the check
+    # would pass on random values; the shard must lie inside the live tensor.
+    parameters = _sharded_adapters(torch.bfloat16)
+    start, end = _SLICE
+    detached = parameters[_OWNED].detach().clone().view(-1)[start:end]
+    optimizer = SimpleNamespace(
+        model_float16_groups=[[parameters[_OWNED]]],
+        shard_float16_groups=[[detached]],
+        shard_fp32_from_float16_groups=[[detached.clone().float()]],
+    )
+    with pytest.raises(AdapterInitError, match="not a view of the live parameter"):
+        helpers["_adapter_master_records"](parameters, optimizer)
 
 
 def test_bf16_master_comparison_is_exact_after_widening(helpers):
