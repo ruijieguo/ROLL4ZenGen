@@ -9,6 +9,13 @@ ends up under a key the model does not have, and its value is dropped by the
 non-strict load. These tests drive ``load_adapter_state``, the function
 ``load_adapter_into_model`` loads through, on a small CPU model with the same
 module names; they need only torch and peft.
+
+The tests assert what the new path must do, not that PEFT is broken, so they
+run unchanged under any PEFT version. On PEFT 0.12.0 (the version ROLL pins)
+``test_hyperconnection_lora_values_survive_loading`` fails when
+``load_adapter_state`` is replaced by ``set_peft_model_state_dict``, which is
+how it was confirmed red at b4dd132. A PEFT release without the ``str.replace``
+would make that one test pass on the old code too.
 """
 
 import pytest
@@ -396,3 +403,60 @@ def test_a_bfloat16_shard_widens_into_a_float32_adapter():
     loaded = _saved_state(model)
     assert {value.dtype for value in loaded.values()} == {torch.float32}
     assert [key for key in sorted(shard) if not torch.equal(loaded[key], shard[key].float())] == []
+
+
+def test_load_adapter_into_model_loads_through_the_real_key_mapping(tmp_path, monkeypatch):
+    """One gloo rank on CPU through ``load_adapter_into_model`` with the real ``load_adapter_state``.
+
+    Only the two steps that need megatron are replaced, as in the two-rank test
+    of ``test_adapter_init_source.py``: this build's layout (megatron's parallel
+    state) and the shard reader (mcore_adapter's checkpoint loader, here a
+    ``torch.load`` of the file in the resolved shard directory). Path
+    resolution, layout comparison, the structural check, the load, the
+    read-back, the collective and the receipt are the production code.
+    """
+    try:
+        from roll.models import model_providers
+    except Exception as exc:  # pragma: no cover - environment dependent
+        pytest.skip(f"roll.models.model_providers imports ray and transformers at module scope: {exc}")
+    import os
+    from types import SimpleNamespace
+
+    import torch.distributed as dist
+
+    from roll.utils.adapter_init import _compute_state_digest, build_adapter_layout, read_init_receipt, write_layout
+
+    model = _build(ALL_TARGETS, extra_state_on_qkv=True)
+    shard = _trained_values(_saved_state(model))
+    package = tmp_path / "inits" / "pkg"
+    (package / "default").mkdir(parents=True)
+    torch.save({"model": shard}, package / "default" / "shard.pt")
+    layout = build_adapter_layout(
+        roll_commit="0" * 40, mcore_adapter_version="0.0.0", base_config_sha256="1" * 64,
+        base_weights_digest="2" * 64, tokenizer_files={"tokenizer.json": "3" * 64},
+        tensor_parallel_size=1, pipeline_parallel_size=1, pipeline_layer_ranges=[[0, 0]],
+        context_parallel_size=1, expert_parallel_size=1, expert_tensor_parallel_size=1, experts_per_rank=0,
+        rank_expert_ranges={}, lora_rank=2, lora_alpha=4, lora_dropout=0.0,
+        target_modules=["hc.input_mix_weight_down", "self_attention.linear_qkv"],
+        hyperconnection_targets=["hc.input_mix_weight_down"],
+    )
+    write_layout(package / "adapter_layout.json", layout)
+    monkeypatch.setattr(model_providers, "actual_adapter_layout", lambda *_args, **_kwargs: layout)
+    monkeypatch.setattr(
+        model_providers,
+        "_load_checkpoint_state",
+        lambda directory: torch.load(os.path.join(directory, "shard.pt"), weights_only=True),
+    )
+    receipt = tmp_path / "init_receipt.json"
+    model_args = SimpleNamespace(adapter_name_or_path=str(package), init_receipt_path=str(receipt))
+
+    dist.init_process_group("gloo", init_method=f"file://{tmp_path / 'rdzv'}", rank=0, world_size=1)
+    try:
+        state = model_providers.load_adapter_into_model(SimpleNamespace(models=[model]), model_args, None)
+    finally:
+        dist.destroy_process_group()
+
+    _assert_reads_back(model, shard)
+    record = {"rank": 0, "keys_loaded": len(shard), "state_digest": _compute_state_digest(shard)}
+    assert state["rank_records"] == [record]
+    assert read_init_receipt(receipt)["rank_records"] == [record]
