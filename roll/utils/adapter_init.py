@@ -270,6 +270,26 @@ def load_adapter_state(
         raise AdapterInitError(f"adapter keys were not loaded into the model: {not_loaded[:limit]}")
 
 
+def restore_adapter_states(
+    peft_model: "torch.nn.Module", adapter_states: Mapping[str, Mapping[str, Any]], limit: int = 5
+) -> None:
+    """Load every adapter of ``peft_model`` from a training checkpoint (resume).
+
+    ``adapter_states`` maps each adapter name to what ``load_checkpoint`` reads
+    from ``<checkpoint>/<adapter_name>``: ``{"model": shard}`` as
+    ``save_checkpoint`` writes it, or the bare shard. This still loads through
+    PEFT's ``set_peft_model_state_dict`` exactly as
+    ``VirtualModels.load_state_dict`` does.
+    """
+    from peft.utils import set_peft_model_state_dict
+
+    for adapter_name in peft_model.peft_config:
+        state = adapter_states[adapter_name]
+        set_peft_model_state_dict(
+            peft_model.base_model.model, state["model"] if "model" in state else state, adapter_name
+        )
+
+
 # ---------------------------------------------------------------------------
 # Load receipt
 # ---------------------------------------------------------------------------
