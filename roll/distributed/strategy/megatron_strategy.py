@@ -199,19 +199,28 @@ def _optimizer_master_pairs(optimizer: Any) -> Dict[int, Tuple[torch.Tensor, Opt
 
         model_groups = getattr(leaf, "model_float16_groups", None) or []
         master_groups = getattr(leaf, "shard_fp32_from_float16_groups", None) or []
-        shard_groups = getattr(leaf, "shard_float16_groups", None) or []
+        shard_groups = getattr(leaf, "shard_float16_groups", None)
+        if shard_groups is not None and len(shard_groups) != len(model_groups):
+            raise AdapterInitError("optimizer master parameters not found (bf16 shard count mismatch)")
         for index, model_group in enumerate(model_groups):
             masters = master_groups[index] if index < len(master_groups) else []
-            shards = shard_groups[index] if index < len(shard_groups) else []
             if masters and len(masters) != len(model_group):
+                raise AdapterInitError("optimizer master parameters not found (bf16 shard count mismatch)")
+            if shard_groups is not None and len(shard_groups[index]) != len(model_group):
                 raise AdapterInitError("optimizer master parameters not found (bf16 shard count mismatch)")
             for offset, param in enumerate(model_group):
                 master = masters[offset] if offset < len(masters) else None
-                shard = shards[offset] if offset < len(shards) else None
-                if master is None and shard is not None:
-                    # Hybrid keys its masters by shard; the fp8 placeholder case
-                    # has no shard and stays unpaired.
-                    master = hybrid_mapping.get(shard)
+                if shard_groups is None:
+                    shard = None
+                else:
+                    shard = shard_groups[index][offset]
+                    if shard is None:
+                        # No shard view (distrib_optimizer.py:362-364): there is
+                        # nothing to compare a master with, so stay unpaired.
+                        continue
+                    if master is None:
+                        # Hybrid keys its masters by shard.
+                        master = hybrid_mapping.get(shard)
                 if master is not None:
                     pairs[id(param)] = (master, shard)
     if not pairs:
@@ -261,7 +270,9 @@ def _live_slice(shard: Any, parameter: torch.Tensor) -> Optional[torch.Tensor]:
     means a shard that no longer aliases the live storage cannot vouch for
     values the model does not hold.
     """
-    if not isinstance(shard, torch.Tensor) or shard.dim() != 1:
+    if not isinstance(shard, torch.Tensor) or shard.dim() != 1 or shard.numel() == 0:
+        # An empty shard would match an empty master vacuously; Megatron never
+        # builds one (distrib_optimizer.py:152).
         return None
     if shard.device != parameter.device or shard.dtype != parameter.dtype or not parameter.is_contiguous():
         return None
