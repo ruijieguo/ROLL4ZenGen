@@ -169,8 +169,16 @@ def _optimizer_master_pairs(optimizer: Any) -> Dict[int, Tuple[torch.Tensor, Opt
       ``shard_float16_groups``, so a bf16 parameter reaches its master through
       that view, and the master is compared with the same view.
 
-    Without ``shard_float16_groups`` (no distributed optimizer) the shard is
-    ``None`` and the master is compared with the whole parameter, as before.
+    A ``None`` entry in ``shard_float16_groups`` is an fp8 parameter whose
+    recipe is not "delayed" (``distrib_optimizer.py:362-364``); it has no view
+    to compare with and stays unpaired even if it has a master. Only a leaf
+    that has ``model_float16_groups`` but no ``shard_float16_groups`` at all
+    compares its masters with the whole parameter. Megatron's non-distributed
+    ``Float16OptimizerWithFloat16Params`` does not reach that path: its groups
+    are ``float16_groups``, ``fp32_from_float16_groups`` and
+    ``fp32_from_fp32_groups``, so with the distributed optimizer off this
+    raises "optimizer master parameters not found", as it did before the
+    shard-aware check.
 
     Anything else raises ``AdapterInitError`` with "optimizer master parameters
     not found" rather than silently skipping the check, per the P3 ruling.

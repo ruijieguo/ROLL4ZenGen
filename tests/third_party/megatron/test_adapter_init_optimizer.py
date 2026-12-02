@@ -158,8 +158,9 @@ def test_extracts_native_fp32_masters(helpers):
 
 
 def test_extracts_bf16_masters_directly(helpers):
-    # Without shard_float16_groups there is no shard view, so the master is
-    # compared with the whole parameter (the non-distributed case).
+    # A leaf with no shard_float16_groups has no shard view, so the master is
+    # compared with the whole parameter. (Megatron's non-distributed optimizer
+    # names its groups float16_groups etc. and does not reach this path.)
     weight = torch.nn.Parameter(torch.zeros(2, dtype=torch.bfloat16))
     master = torch.ones(2, dtype=torch.float32)
     optimizer = SimpleNamespace(
