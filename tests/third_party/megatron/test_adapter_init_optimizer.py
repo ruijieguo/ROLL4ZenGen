@@ -27,7 +27,10 @@ Against fake optimizer objects, covered here:
   non-zero storage offset passes, one reaching into a neighbouring parameter
   fails, and each other way a shard can fail to be a view of the live
   parameter (non-contiguous parameter, non-1-D shard, stride, storage, dtype,
-  non-tensor) is rejected;
+  non-tensor, empty) is rejected;
+* a shard-view list that does not match the bf16 groups in group count or
+  length raises a shard count mismatch, and a ``None`` shard placeholder in
+  a distributed optimizer leaves its master unpaired;
 * a master holding stale random values fails the check, and so does a shard
   that is not a view of the live parameter (its values could be stale too);
 * rewriting a receipt keeps every other field and adds ``optimizer_masters``.
@@ -181,6 +184,42 @@ def test_skips_slots_without_a_master(helpers):
     weight = torch.nn.Parameter(torch.zeros(2, dtype=torch.bfloat16))
     optimizer = SimpleNamespace(
         model_float16_groups=[[fp8, weight]], shard_fp32_from_float16_groups=[[None, torch.ones(2)]]
+    )
+    assert set(helpers["_optimizer_master_pairs"](optimizer)) == {id(weight)}
+
+
+@pytest.mark.parametrize("where", ["group count", "count within a group"])
+def test_raises_on_a_mismatched_bf16_shard_view_count(helpers, where):
+    first = torch.nn.Parameter(torch.zeros(2, dtype=torch.bfloat16))
+    second = torch.nn.Parameter(torch.zeros(2, dtype=torch.bfloat16))
+    if where == "group count":
+        model_groups = [[first], [second]]
+        shard_groups = [[first.detach().view(-1)]]
+        master_groups = [[torch.zeros(2)], [torch.zeros(2)]]
+    else:
+        model_groups = [[first, second]]
+        shard_groups = [[first.detach().view(-1)]]
+        master_groups = [[torch.zeros(2), torch.zeros(2)]]
+    optimizer = SimpleNamespace(
+        model_float16_groups=model_groups,
+        shard_float16_groups=shard_groups,
+        shard_fp32_from_float16_groups=master_groups,
+    )
+    with pytest.raises(AdapterInitError, match="bf16 shard count mismatch"):
+        helpers["_optimizer_master_pairs"](optimizer)
+
+
+def test_a_none_shard_placeholder_stays_unpaired(helpers):
+    # distrib_optimizer.py:362-364: an fp8 parameter whose recipe is not
+    # "delayed" gets shard_model_param = None but, without the precision-aware
+    # optimizer, still a 1-D master. There is no view to compare it with, so
+    # it is not paired, rather than compared with the whole parameter.
+    fp8 = torch.nn.Parameter(torch.zeros(2, 3, dtype=torch.bfloat16))
+    weight = torch.nn.Parameter(torch.zeros(2, dtype=torch.bfloat16))
+    optimizer = SimpleNamespace(
+        model_float16_groups=[[fp8, weight]],
+        shard_float16_groups=[[None, weight.detach().view(-1)]],
+        shard_fp32_from_float16_groups=[[torch.zeros(6), torch.zeros(2)]],
     )
     assert set(helpers["_optimizer_master_pairs"](optimizer)) == {id(weight)}
 
@@ -505,6 +544,7 @@ def _contiguous_parameter():
         "shard in another storage",
         "shard dtype differs",
         "shard not a tensor",
+        "shard empty",
     ],
 )
 def test_live_slice_rejects(helpers, case):
@@ -521,6 +561,9 @@ def test_live_slice_rejects(helpers, case):
             # Same storage and element size, so only the dtype check stops it.
             "shard dtype differs": flat[0:4].view(torch.int16),
             "shard not a tensor": [0.0, 1.0],
+            # Megatron never builds one (distrib_optimizer.py:152), and an
+            # empty master would match it vacuously.
+            "shard empty": flat[3:3],
         }[case]
     assert helpers["_live_slice"](shard, parameter) is None
 
