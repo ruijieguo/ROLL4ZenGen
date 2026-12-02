@@ -164,6 +164,17 @@ def _worker(rank, directory, corruption):
                 hook = model.input_mix_weight_down.lora_A["secondary"]._register_load_state_dict_pre_hook(
                     drop_weight
                 )
+            elif corruption == "ambiguous_mapping":
+                # The file is valid and matches the save side, which reads only
+                # input_mix_weight_down.lora_A.secondary.weight. Rank 1's model
+                # also holds input_mix_weight_down.modules_to_save.secondary.lora_A.weight,
+                # which the segment mapping turns into the same saved key, so
+                # only check_adapter_states can refuse it. torch.zeros keeps the
+                # global RNG where before_rng saw it.
+                extra = torch.nn.Module()
+                extra.lora_A = torch.nn.Module()
+                extra.lora_A.weight = torch.nn.Parameter(torch.zeros(2, 2))
+                model.input_mix_weight_down.modules_to_save = torch.nn.ModuleDict({"secondary": extra})
             elif corruption == "missing_file":
                 path.unlink()
             elif corruption == "unreadable":
@@ -190,6 +201,10 @@ def _worker(rank, directory, corruption):
             # neither as the error itself nor anywhere on its cause chain.
             found = find_adapter_init_error(exc)
             init_error = None if found is None else f"{type(found).__name__}: {found}"
+        if corruption == "ambiguous_mapping" and rank == 1:
+            # Back to the model the checkpoint was saved from, so the state
+            # comparisons below and the repaired load see the same keys.
+            del model.input_mix_weight_down.modules_to_save
         # Both ranks must reach the same final collective without hanging,
         # and every live training state must retain its newer pre-load value.
         outcomes = [None, None]
@@ -200,6 +215,9 @@ def _worker(rank, directory, corruption):
         assert "adapter" in outcomes[0].lower() and "rank 1" in outcomes[0].lower(), outcomes
         assert init_errors == [None, None], init_errors
         assert strategy.model.models is strategy.models_wrapped
+        if corruption == "ambiguous_mapping":
+            # Refused by check_adapter_states, the save-side check passed.
+            assert all(outcome.startswith("ValueError: ") and "ambiguous" in outcome for outcome in outcomes), outcomes
         if corruption == "dropped_on_load":
             # Model state is restored last, so optimizer and scheduler already
             # hold the checkpoint's values; the RNG is restored after the model.
@@ -231,7 +249,8 @@ def _worker(rank, directory, corruption):
 
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="requires CPU Gloo")
 @pytest.mark.parametrize("corruption", [
-    "missing_file", "unreadable", "missing_tensor", "unknown_tensor", "shape", "non_tensor", "dropped_on_load"
+    "missing_file", "unreadable", "missing_tensor", "unknown_tensor", "shape", "non_tensor", "ambiguous_mapping",
+    "dropped_on_load",
 ])
 def test_nonzero_rank_adapter_failure_rejects_before_training_state_changes(tmp_path, corruption):
     mp.spawn(_worker, args=(str(tmp_path), corruption), nprocs=2, join=True)
