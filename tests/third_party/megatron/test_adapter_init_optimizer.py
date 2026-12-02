@@ -21,6 +21,13 @@ Against fake optimizer objects, covered here:
   a master on this rank and each master is compared with its own slice of the
   live parameter, for the Hybrid, plain bf16, and native fp32 layouts;
 * a rank with no adapter master at all fails instead of skipping;
+* with Hybrid CPU offload, a native fp32 shard is checked through its CPU copy
+  in ``gpu_params_map_cpu_copy``, and a stale CPU copy fails;
+* shards inside one shared DDP param buffer: a shard of a parameter at a
+  non-zero storage offset passes, one reaching into a neighbouring parameter
+  fails, and each other way a shard can fail to be a view of the live
+  parameter (non-contiguous parameter, non-1-D shard, stride, storage, dtype,
+  non-tensor) is rejected;
 * a master holding stale random values fails the check, and so does a shard
   that is not a view of the live parameter (its values could be stale too);
 * rewriting a receipt keeps every other field and adds ``optimizer_masters``.
@@ -423,6 +430,99 @@ def _tensor_digest_helper(tensor):
     from roll.utils.adapter_init import _compute_tensor_digest
 
     return _compute_tensor_digest(tensor)
+
+
+# ---------------------------------------------------------------------------
+# fp32 master copies: shards inside a shared DDP param buffer
+# ---------------------------------------------------------------------------
+#
+# Megatron's DDP points every parameter's ``.data`` into one contiguous param
+# buffer, so parameters share a storage and all but the first sit at a
+# non-zero ``storage_offset()``. ``_live_slice`` must locate a shard relative
+# to its own parameter and refuse one that runs into a neighbour.
+
+
+def _buffer_adapters():
+    """Three bf16 adapters laid out back to back in one buffer: 12, 12, 6 elements."""
+    buffer = torch.randn(30, generator=torch.Generator().manual_seed(3)).to(torch.bfloat16)
+    shapes = {"a.first": (4, 3), "b.second": (3, 4), "c.third": (2, 3)}
+    parameters, start = {}, 0
+    for name, shape in shapes.items():
+        parameter = torch.nn.Parameter(torch.empty(shape, dtype=torch.bfloat16))
+        size = shape[0] * shape[1]
+        parameter.data = buffer[start : start + size].view(shape)
+        parameters[name] = parameter
+        start += size
+    return buffer, parameters
+
+
+def _bf16_optimizer_over(parameter, shard):
+    return SimpleNamespace(
+        model_float16_groups=[[parameter]],
+        shard_float16_groups=[[shard]],
+        shard_fp32_from_float16_groups=[[shard.clone().float()]],
+    )
+
+
+def test_a_shard_of_a_parameter_at_a_buffer_offset_passes(helpers):
+    buffer, parameters = _buffer_adapters()
+    second = parameters["b.second"]
+    assert second.storage_offset() == 12
+    shard = buffer[14:21]
+    optimizer = _bf16_optimizer_over(second, shard)
+    assert torch.equal(helpers["_live_slice"](shard, second), second.detach().view(-1)[2:9])
+    records = helpers["_adapter_master_records"](parameters, optimizer)
+    master = optimizer.shard_fp32_from_float16_groups[0][0]
+    assert records == [{"key": "b.second", "digest": _tensor_digest_helper(master)}]
+
+
+@pytest.mark.parametrize("span", [(20, 27), (10, 14)], ids=["into the next parameter", "from the previous parameter"])
+def test_a_shard_reaching_into_a_neighbouring_parameter_fails(helpers, span):
+    buffer, parameters = _buffer_adapters()
+    shard = buffer[span[0] : span[1]]
+    assert helpers["_live_slice"](shard, parameters["b.second"]) is None
+    with pytest.raises(AdapterInitError, match="not a view of the live parameter"):
+        helpers["_adapter_master_records"](parameters, _bf16_optimizer_over(parameters["b.second"], shard))
+
+
+def _non_contiguous_case():
+    buffer = torch.arange(12, dtype=torch.bfloat16)
+    parameter = torch.nn.Parameter(torch.empty(3, 4, dtype=torch.bfloat16))
+    parameter.data = buffer.view(4, 3).t()
+    return buffer[0:4], parameter
+
+
+def _contiguous_parameter():
+    return torch.nn.Parameter(torch.arange(12, dtype=torch.bfloat16).view(3, 4))
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "parameter not contiguous",
+        "shard not 1-D",
+        "shard stride not 1",
+        "shard in another storage",
+        "shard dtype differs",
+        "shard not a tensor",
+    ],
+)
+def test_live_slice_rejects(helpers, case):
+    if case == "parameter not contiguous":
+        shard, parameter = _non_contiguous_case()
+    else:
+        parameter = _contiguous_parameter()
+        flat = parameter.detach().view(-1)
+        shard = {
+            # One element, so the stride check alone would not catch it.
+            "shard not 1-D": parameter.detach()[0:1, 0:1],
+            "shard stride not 1": flat[0:6:2],
+            "shard in another storage": flat.clone()[0:4],
+            # Same storage and element size, so only the dtype check stops it.
+            "shard dtype differs": flat[0:4].view(torch.int16),
+            "shard not a tensor": [0.0, 1.0],
+        }[case]
+    assert helpers["_live_slice"](shard, parameter) is None
 
 
 # ---------------------------------------------------------------------------
