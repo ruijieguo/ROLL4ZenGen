@@ -156,7 +156,11 @@ def _optimizer_master_pairs(optimizer: Any) -> Dict[int, Tuple[torch.Tensor, Opt
 
     * ``model_fp32_groups`` zipped with ``shard_fp32_groups`` -- native fp32
       parameters, whose shard view *is* the master
-      (``offload_states_patch.py`` documents exactly this);
+      (``offload_states_patch.py`` documents exactly this), except under the
+      CPU offload Hybrid optimizer: there an offloaded fp32 shard skips
+      ``param_to_fp32_param`` and is stepped through its CPU clone in
+      ``gpu_params_map_cpu_copy``, which the step then copies back over the
+      shard, so that CPU copy is the master;
     * ``model_float16_groups`` zipped with ``shard_fp32_from_float16_groups`` --
       a bf16 parameter and the fp32 clone of its shard, compared with the view
       at the same position in ``shard_float16_groups``;
@@ -179,15 +183,19 @@ def _optimizer_master_pairs(optimizer: Any) -> Dict[int, Tuple[torch.Tensor, Opt
             hybrid_mapping = getattr(getattr(leaf, "optimizer", None), "param_to_fp32_param", None) or {}
         else:
             hybrid_mapping = dict(hybrid_mapping)
+        cpu_copies = getattr(leaf, "gpu_params_map_cpu_copy", None)
+        if not cpu_copies:
+            cpu_copies = getattr(getattr(leaf, "optimizer", None), "gpu_params_map_cpu_copy", None) or {}
 
         for model_group, shard_group in zip(
             getattr(leaf, "model_fp32_groups", None) or [], getattr(leaf, "shard_fp32_groups", None) or []
         ):
             if len(model_group) != len(shard_group):
                 raise AdapterInitError("optimizer master parameters not found (fp32 shard count mismatch)")
-            for param, master in zip(model_group, shard_group):
-                if master is not None:
-                    pairs[id(param)] = (master, master)
+            for param, shard in zip(model_group, shard_group):
+                if shard is not None:
+                    # An offloaded shard is stepped through its CPU copy.
+                    pairs[id(param)] = (cpu_copies.get(shard, shard), shard)
 
         model_groups = getattr(leaf, "model_float16_groups", None) or []
         master_groups = getattr(leaf, "shard_fp32_from_float16_groups", None) or []
