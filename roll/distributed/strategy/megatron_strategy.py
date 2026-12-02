@@ -93,7 +93,9 @@ from roll.utils.adapter_init import (
     AdapterInitError,
     _compute_tensor_digest,
     agree_on_errors,
+    check_adapter_states,
     read_init_receipt,
+    restore_adapter_states,
     write_init_receipt,
     write_layout,
 )
@@ -2311,8 +2313,7 @@ class MegatronTrainStrategy(MegatronInferStrategy, TrainStrategy):
                 if len(self.models_unwrapped) == 1 and is_peft_available() and isinstance(
                     self.models_unwrapped[0], PeftModel
                 ):
-                    # Match save_checkpoint's per-adapter legacy checkpoint layout
-                    # and VirtualModels.load_state_dict's adapter-name mapping.
+                    # Match save_checkpoint's per-adapter legacy checkpoint layout.
                     adapter_state_dict = {}
                     for adapter_name in self.models_unwrapped[0].peft_config:
                         adapter_dir = os.path.join(load_dir, adapter_name)
@@ -2336,6 +2337,18 @@ class MegatronTrainStrategy(MegatronInferStrategy, TrainStrategy):
                                 f"unexpected={unexpected}, shape_mismatch={sorted(mismatched)}"
                             )
                         adapter_state_dict[adapter_name] = adapter_state
+                    # The check above compares the files with what the save side
+                    # extracts; this one maps the saved keys onto the model's
+                    # keys, as restore_adapter_states will load them.
+                    mapping_error = None
+                    try:
+                        check_adapter_states(self.models_unwrapped[0], adapter_state_dict)
+                    except AdapterInitError as exc:
+                        mapping_error = exc
+                    if mapping_error is not None:
+                        # Drivers map AdapterInitError to INIT_EXIT, the exit
+                        # code of the init start mode; resume keeps ValueError.
+                        raise ValueError(f"Invalid adapter checkpoint: {mapping_error}")
             except Exception as exc:
                 adapter_error = exc
 
@@ -2399,19 +2412,38 @@ class MegatronTrainStrategy(MegatronInferStrategy, TrainStrategy):
             self.optimizer._offload_key_prefix = self._get_offload_key_prefix()
         gradient_context = checkpoint_grad_buffer_offload(self.optimizer) if release_gradients else nullcontext()
         with gradient_context:
-            self.model.models = self.models_unwrapped
-            model_state = None
-            try:
-                # Distributed model checkpoints use the unwrapped model's
-                # shard keys. Factories may allocate merged GDN/MLP tensors.
-                model_state = (adapter_state_dict if adapter_state_dict is not None
-                               else load_state_dict_from_checkpoint(load_dir, models=self.model))
-                assert model_state is not None, "No model state_dict found in checkpoint."
-                self.model.load_state_dict(model_state)
-            finally:
-                self.model.models = self.models_wrapped
-                # Drop merge results before the context recreates gradients.
-                del model_state
+            if adapter_state_dict is not None:
+                # Not VirtualModels.load_state_dict: PEFT's set_peft_model_state_dict
+                # drops the values of targets with "weight" in the module name.
+                restore_error = None
+                try:
+                    restore_adapter_states(self.models_unwrapped[0], adapter_state_dict)
+                except Exception as exc:
+                    restore_error = exc
+                # Every rank reaches this collective, so a rank that failed to
+                # load cannot leave the others waiting in the next one.
+                restore_errors, _ = agree_on_errors(restore_error)
+                if restore_errors:
+                    # A ValueError, and never chained to an AdapterInitError:
+                    # drivers look for AdapterInitError along the cause chain
+                    # and map it to INIT_EXIT, the exit code of the init start
+                    # mode. Other local causes stay chained for the traceback.
+                    raise ValueError(
+                        "Invalid adapter checkpoint, not loaded across ranks: " + "; ".join(restore_errors)
+                    ) from (None if isinstance(restore_error, AdapterInitError) else restore_error)
+            else:
+                self.model.models = self.models_unwrapped
+                model_state = None
+                try:
+                    # Distributed model checkpoints use the unwrapped model's
+                    # shard keys. Factories may allocate merged GDN/MLP tensors.
+                    model_state = load_state_dict_from_checkpoint(load_dir, models=self.model)
+                    assert model_state is not None, "No model state_dict found in checkpoint."
+                    self.model.load_state_dict(model_state)
+                finally:
+                    self.model.models = self.models_wrapped
+                    # Drop merge results before the context recreates gradients.
+                    del model_state
 
         # load rng state
         if os.path.exists(rng_file):
