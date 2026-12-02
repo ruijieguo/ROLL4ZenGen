@@ -109,6 +109,20 @@ def test_a_shard_with_a_missing_or_extra_key_is_refused_before_anything_is_copie
     assert key in _refused(model, {ADAPTER: {"model": shard}})
 
 
+def test_a_damaged_second_adapter_is_refused_before_the_first_one_is_copied():
+    """Every shard is checked before any is loaded: a bad ``secondary`` leaves ``default`` at its old values too."""
+    model, default, secondary = _two_adapters()
+    assert list(model.peft_config) == [ADAPTER, SECONDARY]
+    current = _saved_state(model)
+    assert any(not torch.equal(current[key], default[key]) for key in default)
+    key = f"{HYPERCONNECTION}.block_inject_weight.lora_B.weight"
+    del secondary[key]
+
+    message = _refused(model, {ADAPTER: {"model": default}, SECONDARY: {"model": secondary}})
+
+    assert SECONDARY in message and key in message
+
+
 def test_adapter_names_that_differ_from_the_model_are_refused_before_anything_is_copied():
     model, default, secondary = _two_adapters()
 
