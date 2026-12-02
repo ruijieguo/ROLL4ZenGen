@@ -29,6 +29,7 @@ from roll.utils.adapter_init import (
     check_adapter_states,
     restore_adapter_states,
 )
+from roll.utils.adapter_init_errors import find_adapter_init_error
 
 
 ADAPTER_KEY = "input_mix_weight_down.lora_A.weight"
@@ -178,19 +179,26 @@ def _worker(rank, directory, corruption):
                     damaged["model"][ADAPTER_KEY] = None
                 torch.save(damaged, path)
         error = None
+        init_error = None
         try:
             strategy.load_checkpoint(str(checkpoint))
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"
+            # The pipelines unwrap worker failures with this walker and the
+            # drivers map an AdapterInitError it finds to INIT_EXIT, which
+            # means a bad init package. A resume failure must not be found,
+            # neither as the error itself nor anywhere on its cause chain.
+            found = find_adapter_init_error(exc)
+            init_error = None if found is None else f"{type(found).__name__}: {found}"
         # Both ranks must reach the same final collective without hanging,
         # and every live training state must retain its newer pre-load value.
         outcomes = [None, None]
         dist.all_gather_object(outcomes, error)
+        init_errors = [None, None]
+        dist.all_gather_object(init_errors, init_error)
         assert all(outcomes), f"every rank must reject rank 1's {corruption}: {outcomes}"
         assert "adapter" in outcomes[0].lower() and "rank 1" in outcomes[0].lower(), outcomes
-        # AdapterInitError means INIT_EXIT (a bad init package) to the drivers,
-        # so a resume failure never surfaces as one.
-        assert not any(outcome.startswith("AdapterInitError") for outcome in outcomes), outcomes
+        assert init_errors == [None, None], init_errors
         assert strategy.model.models is strategy.models_wrapped
         if corruption == "dropped_on_load":
             # Model state is restored last, so optimizer and scheduler already
