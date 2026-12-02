@@ -235,8 +235,26 @@ def load_adapter_state(
     overrides the latter today, so the two key sets are the same; a model that
     starts overriding it needs this function changed with it.
     """
+    model_keys = _check_adapter_shard(peft_model, shard, adapter_name, limit)
     target = peft_model.base_model.model
-    destinations = target.state_dict(keep_vars=True)
+    mapped = {model_keys[key]: value for key, value in shard.items()}
+    # The same final call PEFT makes. ``strict=False`` only because the base
+    # weights are not in ``mapped``.
+    result = target.load_state_dict(mapped, strict=False)
+    not_loaded = sorted(set(result.missing_keys) & mapped.keys()) + sorted(result.unexpected_keys)
+    if not_loaded:
+        raise AdapterInitError(f"adapter keys were not loaded into the model: {not_loaded[:limit]}")
+
+
+def _check_adapter_shard(
+    peft_model: "torch.nn.Module", shard: Mapping[str, Any], adapter_name: str, limit: int
+) -> Dict[str, str]:
+    """The checks ``load_adapter_state`` runs before copying; returns saved key -> model key.
+
+    Reads the model only, so a caller with several shards can check all of
+    them before any is copied.
+    """
+    destinations = peft_model.base_model.model.state_dict(keep_vars=True)
     model_keys: Dict[str, str] = {}
     collisions = []
     for model_key in destinations:
@@ -260,34 +278,57 @@ def load_adapter_state(
             f"adapter shard does not fit the model's adapter '{adapter_name}': missing={missing[:limit]}, "
             f"unexpected={unexpected[:limit]}, shape_or_type_mismatch={shape_mismatched[:limit]}"
         )
-
-    mapped = {model_keys[key]: value for key, value in shard.items()}
-    # The same final call PEFT makes. ``strict=False`` only because the base
-    # weights are not in ``mapped``.
-    result = target.load_state_dict(mapped, strict=False)
-    not_loaded = sorted(set(result.missing_keys) & mapped.keys()) + sorted(result.unexpected_keys)
-    if not_loaded:
-        raise AdapterInitError(f"adapter keys were not loaded into the model: {not_loaded[:limit]}")
+    return model_keys
 
 
 def restore_adapter_states(
     peft_model: "torch.nn.Module", adapter_states: Mapping[str, Mapping[str, Any]], limit: int = 5
 ) -> None:
-    """Load every adapter of ``peft_model`` from a training checkpoint (resume).
+    """Load every adapter of ``peft_model`` from a training checkpoint (resume); all load or this raises.
 
     ``adapter_states`` maps each adapter name to what ``load_checkpoint`` reads
     from ``<checkpoint>/<adapter_name>``: ``{"model": shard}`` as
-    ``save_checkpoint`` writes it, or the bare shard. This still loads through
-    PEFT's ``set_peft_model_state_dict`` exactly as
-    ``VirtualModels.load_state_dict`` does.
-    """
-    from peft.utils import set_peft_model_state_dict
+    ``save_checkpoint`` writes it, or the bare shard. Each shard goes through
+    ``load_adapter_state`` instead of PEFT's ``set_peft_model_state_dict``,
+    which ``VirtualModels.load_state_dict`` calls and which loses the values of
+    targets with ``weight`` in their module name.
 
-    for adapter_name in peft_model.peft_config:
-        state = adapter_states[adapter_name]
-        set_peft_model_state_dict(
-            peft_model.base_model.model, state["model"] if "model" in state else state, adapter_name
+    Checked for every adapter before any value is copied, each raising
+    ``AdapterInitError``: the adapter names in ``adapter_states`` are exactly
+    those in ``peft_model.peft_config``, and every shard passes the pre-copy
+    checks of ``load_adapter_state`` (key mapping, key set, types and shapes).
+    The shards are then loaded one adapter at a time. A failure after that can
+    only be a post-load condition of ``load_adapter_state``, and adapters
+    loaded before it keep their new values.
+    """
+    shards = check_adapter_states(peft_model, adapter_states, limit)
+    for adapter_name, shard in shards.items():
+        load_adapter_state(peft_model, shard, adapter_name, limit)
+
+
+def check_adapter_states(
+    peft_model: "torch.nn.Module", adapter_states: Mapping[str, Mapping[str, Any]], limit: int = 5
+) -> Dict[str, Mapping[str, Any]]:
+    """The checks ``restore_adapter_states`` runs before copying; returns each adapter's shard.
+
+    Reads the model only. ``load_checkpoint`` calls it while validating the
+    checkpoint, before the optimizer and scheduler are loaded, so a shard that
+    cannot be restored is rejected while every training state is unchanged.
+    """
+    expected_names = list(peft_model.peft_config)
+    missing = sorted(set(expected_names) - set(adapter_states))
+    unexpected = sorted(set(adapter_states) - set(expected_names))
+    if missing or unexpected:
+        raise AdapterInitError(
+            f"adapter checkpoint names do not match the model's adapters: "
+            f"missing={missing[:limit]}, unexpected={unexpected[:limit]}"
         )
+    shards = {}
+    for adapter_name in expected_names:
+        state = adapter_states[adapter_name]
+        shards[adapter_name] = state["model"] if "model" in state else state
+        _check_adapter_shard(peft_model, shards[adapter_name], adapter_name, limit)
+    return shards
 
 
 # ---------------------------------------------------------------------------

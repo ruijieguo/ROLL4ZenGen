@@ -3,7 +3,8 @@
 The production method is compiled unchanged from its AST because importing the
 strategy eagerly requires Ray, CUDA Megatron, and PEFT. Only model assembly,
 PEFT state extraction, and MCA filename selection use small CPU doubles; the
-collectives, validation, state restoration, and failures execute production code.
+collectives, validation, state restoration, and failures execute production code,
+including the adapter key mapping of ``roll.utils.adapter_init``.
 Real PEFT/MCA restoration is covered by test_strategy_checkpoint_resume.py.
 """
 import ast
@@ -22,14 +23,30 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
+from roll.utils.adapter_init import (
+    AdapterInitError,
+    agree_on_errors,
+    check_adapter_states,
+    restore_adapter_states,
+)
+
+
+ADAPTER_KEY = "input_mix_weight_down.lora_A.weight"
+"""The one saved key per adapter; the target name contains ``weight`` like the hyper-connection targets."""
+
 
 class _Adapters(torch.nn.Module):
+    """Keys laid out as on a PEFT model: ``input_mix_weight_down.lora_A.<adapter>.weight``."""
+
     def __init__(self):
         super().__init__()
-        self.adapters = torch.nn.ModuleDict({
+        self.input_mix_weight_down = torch.nn.Module()
+        self.input_mix_weight_down.lora_A = torch.nn.ModuleDict({
             name: torch.nn.Linear(2, 2, bias=False) for name in ("default", "secondary")
         })
-        self.peft_config = {name: object() for name in self.adapters}
+        self.peft_config = {name: object() for name in self.input_mix_weight_down.lora_A}
+        # PeftModel.base_model.model is the module whose keys carry the adapter names.
+        self.base_model = SimpleNamespace(model=self)
 
     def state_dict_for_save_checkpoint(self):
         return self.state_dict()
@@ -44,10 +61,7 @@ class _VirtualModels:
         pass
 
     def load_state_dict(self, state):
-        for name, adapter_state in state.items():
-            self.models[0].adapters[name].load_state_dict({
-                "weight": adapter_state["model"]["lora_A.weight"]
-            })
+        raise AssertionError("adapters must not be restored through VirtualModels.load_state_dict")
 
 
 def _load_adapter_checkpoint(directory):
@@ -69,8 +83,10 @@ def _strategy_class():
         DIST_OPTIMIZER_DIR="dist_optimizer", OPTIMIZER_NAME="optimizer.pt", SCHEDULER_NAME="scheduler.pt",
         PeftModel=_Adapters, is_peft_available=lambda: True,
         get_peft_model_state_dict=lambda model, state, name: {
-            "lora_A.weight": state[f"adapters.{name}.weight"]
+            ADAPTER_KEY: state[f"input_mix_weight_down.lora_A.{name}.weight"]
         },
+        AdapterInitError=AdapterInitError, agree_on_errors=agree_on_errors,
+        check_adapter_states=check_adapter_states, restore_adapter_states=restore_adapter_states,
         load_state_dict_from_checkpoint=_load_adapter_checkpoint,
         get_checkpoint_dir=lambda directory, **kwargs: directory,
         current_platform=SimpleNamespace(set_rng_state=lambda state: None),
@@ -111,9 +127,9 @@ def _worker(rank, directory, corruption):
             use_distributed_optimizer=False, process_index=rank, device="cpu"
         )
         _advance(strategy)
-        for name, adapter in model.adapters.items():
+        for name, adapter in model.input_mix_weight_down.lora_A.items():
             (checkpoint / name).mkdir()
-            state = {"model": {"lora_A.weight": adapter.weight.detach().clone()}}
+            state = {"model": {ADAPTER_KEY: adapter.weight.detach().clone()}}
             torch.save(state, checkpoint / name / f"rank-{rank}.pt")
         saved_model = copy.deepcopy(model.state_dict())
         saved_optimizer = copy.deepcopy(strategy.optimizer.state_dict())
@@ -132,11 +148,22 @@ def _worker(rank, directory, corruption):
         before_scheduler = copy.deepcopy(strategy.scheduler.state_dict())
         before_rng = torch.get_rng_state().clone()
 
+        hook = None
         if rank == 1:
             path = checkpoint / "secondary" / "rank-1.pt"
             original = path.read_bytes()
             damaged = torch.load(path, weights_only=True)
-            if corruption == "missing_file":
+            if corruption == "dropped_on_load":
+                # The file is valid and passes every pre-load check; the value
+                # is lost inside load_state_dict, after optimizer and scheduler
+                # were restored. Rank 0 restores its adapters normally.
+                def drop_weight(state_dict, prefix, *_args):
+                    state_dict.pop(prefix + "weight", None)
+
+                hook = model.input_mix_weight_down.lora_A["secondary"]._register_load_state_dict_pre_hook(
+                    drop_weight
+                )
+            elif corruption == "missing_file":
                 path.unlink()
             elif corruption == "unreadable":
                 path.write_bytes(b"not a torch checkpoint")
@@ -146,9 +173,9 @@ def _worker(rank, directory, corruption):
                 elif corruption == "unknown_tensor":
                     damaged["model"]["unknown.lora_A.weight"] = torch.ones(2, 2)
                 elif corruption == "shape":
-                    damaged["model"]["lora_A.weight"] = torch.ones(1)
+                    damaged["model"][ADAPTER_KEY] = torch.ones(1)
                 elif corruption == "non_tensor":
-                    damaged["model"]["lora_A.weight"] = None
+                    damaged["model"][ADAPTER_KEY] = None
                 torch.save(damaged, path)
         error = None
         try:
@@ -161,16 +188,28 @@ def _worker(rank, directory, corruption):
         dist.all_gather_object(outcomes, error)
         assert all(outcomes), f"every rank must reject rank 1's {corruption}: {outcomes}"
         assert "adapter" in outcomes[0].lower() and "rank 1" in outcomes[0].lower(), outcomes
+        # AdapterInitError means INIT_EXIT (a bad init package) to the drivers,
+        # so a resume failure never surfaces as one.
+        assert not any(outcome.startswith("AdapterInitError") for outcome in outcomes), outcomes
         assert strategy.model.models is strategy.models_wrapped
-        torch.testing.assert_close(model.state_dict(), before_model, atol=0, rtol=0)
-        torch.testing.assert_close(strategy.optimizer.state_dict(), before_optimizer, atol=0, rtol=0)
-        assert strategy.scheduler.state_dict() == before_scheduler
+        if corruption == "dropped_on_load":
+            # Model state is restored last, so optimizer and scheduler already
+            # hold the checkpoint's values; the RNG is restored after the model.
+            assert "secondary" in outcomes[0] and ADAPTER_KEY.replace(".lora_A.", ".lora_A.secondary.") in outcomes[0]
+            torch.testing.assert_close(strategy.optimizer.state_dict(), saved_optimizer, atol=0, rtol=0)
+            assert strategy.scheduler.state_dict() == saved_scheduler
+        else:
+            torch.testing.assert_close(model.state_dict(), before_model, atol=0, rtol=0)
+            torch.testing.assert_close(strategy.optimizer.state_dict(), before_optimizer, atol=0, rtol=0)
+            assert strategy.scheduler.state_dict() == before_scheduler
         torch.testing.assert_close(torch.get_rng_state(), before_rng, atol=0, rtol=0)
         dist.barrier()
 
         # Repairing the bad rank must allow both ranks to restore normally;
         # an implementation that rejects every checkpoint cannot pass.
-        if rank == 1:
+        if hook is not None:
+            hook.remove()
+        elif rank == 1:
             path.write_bytes(original)
         strategy.load_checkpoint(str(checkpoint))
         assert strategy.model.models is strategy.models_wrapped
@@ -184,7 +223,7 @@ def _worker(rank, directory, corruption):
 
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="requires CPU Gloo")
 @pytest.mark.parametrize("corruption", [
-    "missing_file", "unreadable", "missing_tensor", "unknown_tensor", "shape", "non_tensor"
+    "missing_file", "unreadable", "missing_tensor", "unknown_tensor", "shape", "non_tensor", "dropped_on_load"
 ])
 def test_nonzero_rank_adapter_failure_rejects_before_training_state_changes(tmp_path, corruption):
     mp.spawn(_worker, args=(str(tmp_path), corruption), nprocs=2, join=True)
