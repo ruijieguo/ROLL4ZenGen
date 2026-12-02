@@ -342,6 +342,45 @@ def test_native_fp32_shard_view_is_the_master(helpers):
     assert records == [{"key": _OWNED, "digest": _tensor_digest_helper(shard)}]
 
 
+def _hybrid_offloading_fp32(parameters, cpu_copy):
+    """Hybrid with offload: a native fp32 shard is stepped through its CPU copy.
+
+    ``_get_sub_optimizer_param_groups`` (hybrid_optimizer.py:342-352) clones an
+    offloaded shard to CPU and records it in ``gpu_params_map_cpu_copy``; fp32
+    shards skip ``param_to_fp32_param``, and the step copies the CPU copy back
+    over the GPU shard, so the CPU copy is the master.
+    """
+    shard = _owned_shard(parameters)
+    optimizer = SimpleNamespace(
+        model_fp32_groups=[[parameters[_OWNED]]],
+        shard_fp32_groups=[[shard]],
+        optimizer=SimpleNamespace(param_to_fp32_param={}, gpu_params_map_cpu_copy={shard: cpu_copy(shard)}),
+    )
+    return optimizer, shard
+
+
+def test_hybrid_offloaded_fp32_shard_is_checked_through_its_cpu_copy(helpers):
+    parameters = _sharded_adapters(torch.float32)
+    optimizer, shard = _hybrid_offloading_fp32(parameters, lambda shard: shard.detach().clone())
+    cpu_copy = optimizer.optimizer.gpu_params_map_cpu_copy[shard]
+    pairs = helpers["_optimizer_master_pairs"](optimizer)
+    assert pairs[id(parameters[_OWNED])][0] is cpu_copy
+    assert pairs[id(parameters[_OWNED])][1] is shard
+    records = helpers["_adapter_master_records"](parameters, optimizer)
+    assert records == [{"key": _OWNED, "digest": _tensor_digest_helper(cpu_copy)}]
+
+
+def test_hybrid_offloaded_fp32_shard_with_a_stale_cpu_copy_fails(helpers):
+    # An optimizer built before the adapter load keeps the CPU copy at the
+    # random init, while the GPU shard holds the loaded values.
+    parameters = _sharded_adapters(torch.float32)
+    optimizer, _ = _hybrid_offloading_fp32(
+        parameters, lambda shard: torch.randn(shard.numel(), generator=torch.Generator().manual_seed(99))
+    )
+    with pytest.raises(AdapterInitError, match="does not hold the loaded values"):
+        helpers["_adapter_master_records"](parameters, optimizer)
+
+
 def test_a_shard_that_is_not_a_view_of_the_live_parameter_fails(helpers):
     # If the parameter's storage were swapped after the optimizer was built,
     # the shard and a stale master would agree with each other and the check
