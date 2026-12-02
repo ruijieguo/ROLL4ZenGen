@@ -16,6 +16,15 @@ import torch
                          ids=["backbone", "lora", "cpu_master"])
 @pytest.mark.parametrize("initial_update", [True, False], ids=["after_update", "pristine"])
 def test_strategy_checkpoint_resumes_model_optimizer_scheduler_and_rng(tmp_path, monkeypatch, lora, initial_update, from_master):
+    """Save, resume and take the next step through the real strategy.
+
+    Must run on a training host (Megatron, Transformer Engine, one CUDA GPU)
+    with ``RUN_CPU_OPTIMIZER_TESTS=1``; it is skipped everywhere else. The
+    ``lora`` case targets the hyper-connection projections
+    ``input_mix_weight_down``, ``input_mix_weight_up`` and
+    ``block_inject_weight`` and checks their LoRA values by name after resume,
+    the keys PEFT 0.12.0's ``set_peft_model_state_dict`` loses.
+    """
     import torch.distributed as dist
     from megatron.core import dist_checkpointing, parallel_state, tensor_parallel
     from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
@@ -192,7 +201,24 @@ def test_strategy_checkpoint_resumes_model_optimizer_scheduler_and_rng(tmp_path,
 
         monkeypatch.setattr(strategy_module, "load_state_dict_from_checkpoint",
                             check_model_load_has_no_training_grad_buffers)
+        if lora:
+            # PEFT 0.12.0's set_peft_model_state_dict rewrites the "weight" in
+            # these module names and drops their LoRA values on resume. Check
+            # them by name, before and after, so a resume that leaves them at
+            # the fresh adapter's values is caught here and not only by the
+            # whole-state comparison below.
+            weight_targets = ("input_mix_weight_down", "input_mix_weight_up", "block_inject_weight")
+            weight_named = sorted(name for name in saved_model if ".lora_" in name
+                                  and any(target in name for target in weight_targets))
+            for target in weight_targets:
+                assert any(target in name for name in weight_named), target
+            fresh = resumed.models_unwrapped[0].state_dict()
+            assert any(not torch.equal(fresh[name], saved_model[name]) for name in weight_named)
         resumed.load_checkpoint(checkpoint)
+        if lora:
+            restored = resumed.models_unwrapped[0].state_dict()
+            not_restored = [name for name in weight_named if not torch.equal(restored[name], saved_model[name])]
+            assert not_restored == [], not_restored
         if from_master:
             from roll.utils.offload_states import OffloadStateType
 
