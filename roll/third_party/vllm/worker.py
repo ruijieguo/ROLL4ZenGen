@@ -72,6 +72,7 @@ class WorkerBase:
         self._frozen_ngram_sleep_state = None
         self._native_weights_awake = True
         self._sleep_wake_failed = False
+        self._active_lora_int_id: int | None = None
         self.tensor_lora_manager = TensorLoraManager()
 
     def reload_model(self):
@@ -224,4 +225,12 @@ class WorkerV1(WorkerBase):
     def custom_add_lora(self, peft_config) -> bool:
         lora_request = self.tensor_lora_manager.build_request(peft_config)
         super().reload_model()
-        return self.model_runner.add_lora(lora_request)
+        prev = getattr(self, "_active_lora_int_id", None)
+        if prev is not None and prev != lora_request.lora_int_id:
+            if hasattr(self.model_runner, "remove_lora"):
+                self.model_runner.remove_lora(prev)
+            self._active_lora_int_id = None
+        ok = self.model_runner.add_lora(lora_request)
+        if ok:
+            self._active_lora_int_id = lora_request.lora_int_id
+        return ok

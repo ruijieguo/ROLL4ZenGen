@@ -154,9 +154,17 @@ class BasePipeline:
 
         metrics = self.state.log_history[-1]
         metrics["system/step"] = global_step
-        if self.pipeline_config.save_steps > 0 and global_step > 0 and (
-            global_step % self.pipeline_config.save_steps == 0 or global_step == self.pipeline_config.max_steps - 1
-        ):
+        should_save = self.pipeline_config.save_steps > 0 and (
+            (global_step == 0 and self.pipeline_config.max_steps == 1)
+            or (
+                global_step > 0
+                and (
+                    global_step % self.pipeline_config.save_steps == 0
+                    or global_step == self.pipeline_config.max_steps - 1
+                )
+            )
+        )
+        if should_save:
             total_workers = sum(cluster.world_size for cluster in self.checkpoint_clusters)
             self.checkpoint_manager.init_register_counter(total_workers+1) # 1 means pipeline state
 
