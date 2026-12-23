@@ -336,6 +336,7 @@ def test_env_affinity_prefers_local_node_and_stays_sticky(monkeypatch):
         prefer_local_node=True,
     )
 
+    monkeypatch.setattr(mods.router_mod.ray, "get", lambda ref: ref)
     async def _run():
         await router.initialize()
         res1 = await router.generate_request(payload={"turn": 1}, request_id="r1", uid=20, src_node_rank=2)
@@ -360,6 +361,7 @@ def test_env_affinity_overflows_when_local_rank_inactive(monkeypatch):
         prefer_local_node=True,
     )
 
+    monkeypatch.setattr(mods.router_mod.ray, "get", lambda ref: ref)
     async def _run():
         await router.initialize()
         router.active_dp_ranks.discard(1)
@@ -383,6 +385,7 @@ def test_env_affinity_abort_requests_is_idempotent_and_discard_safe(monkeypatch)
         prefer_local_node=True,
     )
 
+    monkeypatch.setattr(mods.router_mod.ray, "get", lambda ref: ref)
     async def _run():
         await router.initialize()
         gen_task = asyncio.create_task(
@@ -428,10 +431,19 @@ def test_3arg_router_subclasses_and_default_control_slots_zero_preserved(monkeyp
             self.target_cls = target_cls
 
         def options(self, **kwargs):
-            recorded_options[self.target_cls.__name__] = dict(kwargs)
+            name = getattr(self.target_cls, "__name__", None)
+            if name is None:
+                meta = getattr(self.target_cls, "__ray_metadata__", None)
+                name = getattr(meta, "class_name", str(self.target_cls))
+            recorded_options[name] = dict(kwargs)
             return SimpleNamespace(remote=lambda *a, **kw: SimpleNamespace(cls=self.target_cls, args=a, kwargs=kw))
 
     monkeypatch.setattr(mods.rollout_scheduler_mod.ray, "remote", lambda cls: _FakeRemoteActorClass(cls))
+    monkeypatch.setattr(
+        mods.rollout_scheduler_mod.ray,
+        "get_runtime_context",
+        lambda: SimpleNamespace(get_node_id=lambda: "head-node-id"),
+    )
     monkeypatch.setattr(
         mods.rollout_scheduler_mod,
         "GroupQueueManager",
@@ -631,6 +643,7 @@ def test_proxy_layers_forward_src_node_rank_conditionally_and_abort(monkeypatch)
             or "ray-aborted"
         )
 
+    monkeypatch.setattr(mods.router_mod.ray, "get", lambda ref: ref)
     async def _run():
         inproc = InprocProxy(_FakeInprocManager())
         await inproc.generate_request({}, "i1", 1)
@@ -740,6 +753,7 @@ def test_env_affinity_abort_requests_retries_after_rpc_failure(monkeypatch):
         prefer_local_node=True,
     )
 
+    monkeypatch.setattr(mods.router_mod.ray, "get", lambda ref: ref)
     async def _run():
         await router.initialize()
         task0 = asyncio.create_task(
@@ -811,6 +825,7 @@ def test_env_affinity_abort_requests_locks_state_but_releases_during_rpc(monkeyp
 
     workers[0].abort_requests = _FakeRemoteMethod(_slow_failing_abort)
 
+    monkeypatch.setattr(mods.router_mod.ray, "get", lambda ref: ref)
     async def _run():
         await router.initialize()
         tracking_lock = _TrackingLock(router.routing_lock)

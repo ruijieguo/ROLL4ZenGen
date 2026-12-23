@@ -23,6 +23,13 @@ import pytest
 ROLL_ROOT = Path(__file__).resolve().parents[2]
 
 
+def _attach_fake_logger(worker: Any, logger: Any) -> None:
+    if isinstance(getattr(type(worker), "logger", None), property):
+        worker._logger = logger
+    else:
+        worker.logger = logger
+
+
 def _make_stub_module(name: str, **attrs: Any) -> types.ModuleType:
     mod = types.ModuleType(name)
     for key, value in attrs.items():
@@ -774,7 +781,7 @@ def test_one_optimizer_step_per_rollout_merges_microbatches_and_aligns_set_max_s
         worker = worker_mod.ActorWorker.__new__(worker_mod.ActorWorker)
         worker.worker_name = "actor_train-0"
         worker.cluster_name = "actor_train"
-        worker.logger = _FakeLogger()
+        _attach_fake_logger(worker, _FakeLogger())
         worker._logprobs_cache = {}
         worker.worker_config = SimpleNamespace(
             use_dynamic_batching_in_train=True,
@@ -986,7 +993,7 @@ def test_resume_weights_only_hf_injects_path_before_initialize_verifies_masters_
         w.worker_name = "actor_train-0"
         w.cluster_name = "actor_train"
         w.local_rank = 0
-        w.logger = _FakeLogger()
+        _attach_fake_logger(w, _FakeLogger())
         w._inflight_upload_lock = threading.Lock()
         w._inflight_upload_steps = {}
         w._logprobs_cache = {}
@@ -1201,7 +1208,7 @@ def test_hf_publish_marker_and_cleanup_respects_real_rise_pins_and_inflight_uplo
         w.local_rank = local_rank
         w.worker_name = f"actor_train-{local_rank}"
         w.cluster_name = "actor_train"
-        w.logger = _FakeLogger()
+        _attach_fake_logger(w, _FakeLogger())
         w._inflight_upload_lock = threading.Lock()
         w._inflight_upload_steps = {}
         w.pipeline_config = SimpleNamespace(
@@ -1575,7 +1582,7 @@ def test_per_node_rank_zero_guard_and_clear_cache_false(monkeypatch, tmp_path):
         w.local_rank = 0  # Every 1-GPU Ray actor has LOCAL_RANK=0.
         w.worker_name = f"actor_train-{global_rank}"
         w.cluster_name = "actor_train"
-        w.logger = _FakeLogger()
+        _attach_fake_logger(w, _FakeLogger())
         w._inflight_upload_lock = threading.Lock()
         w._inflight_upload_steps = {}
         w.rank_info = SimpleNamespace(rank=global_rank) if include_rank_info else None
