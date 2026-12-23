@@ -492,7 +492,17 @@ def test_3arg_router_subclasses_and_default_control_slots_zero_preserved(monkeyp
             "input_ids": mods.tensor_fn([[1, 2]]),
             "attention_mask": mods.tensor_fn([[1, 1]]),
         },
-        meta_info={"generation_config": {"num_return_sequences": 1, "max_new_tokens": 4}},
+        meta_info={
+            "generation_config": {
+                "num_return_sequences": 1,
+                "max_new_tokens": 4,
+                "temperature": 1.0,
+                "top_p": 1.0,
+                "top_k": -1,
+                "repetition_penalty": 1.0,
+                "stop_strings": None,
+            }
+        },
     )
     asyncio.run(client.generate_request(req, request_id="rid-a", uid=7))
     client.generate_request_sync(req, request_id="rid-s", uid=7)
@@ -563,7 +573,12 @@ def test_policy_proxy_plumbs_request_id_src_node_rank_and_abort(monkeypatch):
         classmethod(lambda cls, scheduler: _FakeRouterClient()),
     )
 
-    proxy = mods.policy_proxy_mod.PolicyProxy(generate_scheduler=SimpleNamespace())
+    proxy = mods.policy_proxy_mod.PolicyProxy(
+        generate_scheduler=SimpleNamespace(),
+        llm_proxy_config=None,
+        tokenizer=None,
+        env=None,
+    )
     lm_input = mods.data_proto_cls(
         meta_info={"src_rank": 9, "request_id": "req-99", "src_node_rank": 3}
     )
@@ -701,3 +716,52 @@ def test_proxy_layers_forward_src_node_rank_conditionally_and_abort(monkeypatch)
         ("abort-async", ["c1"], 5),
         ("abort", ["c2"], 5),
     ]
+
+
+def test_env_affinity_abort_requests_retries_after_rpc_failure(monkeypatch):
+    mods = _load_target_modules(monkeypatch)
+    gate = asyncio.Event()
+    workers = [_FakeWorker(i, gate=gate) for i in range(4)]
+
+    # Fail first abort RPC on rank 2, succeed on retry; rank 0 succeeds immediately.
+    rank2_attempts = {"count": 0}
+
+    async def _flaky_abort(request_ids):
+        rank2_attempts["count"] += 1
+        workers[2].aborted_calls.append(list(request_ids))
+        if rank2_attempts["count"] == 1:
+            raise RuntimeError("transient abort RPC failure")
+
+    workers[2].abort_requests = _FakeRemoteMethod(_flaky_abort)
+    router, _router_manager = _make_env_router(
+        mods,
+        workers=workers,
+        dp_rank_to_node_rank={0: 0, 1: 1, 2: 2, 3: 3},
+        prefer_local_node=True,
+    )
+
+    async def _run():
+        await router.initialize()
+        task0 = asyncio.create_task(
+            router.generate_request(payload={"turn": 1}, request_id="req-0", uid=10, src_node_rank=0)
+        )
+        task2 = asyncio.create_task(
+            router.generate_request(payload={"turn": 1}, request_id="req-2", uid=20, src_node_rank=2)
+        )
+        while "req-0" not in router.running_requests[0] or "req-2" not in router.running_requests[2]:
+            await asyncio.sleep(0)
+
+        with pytest.raises(RuntimeError, match="transient abort RPC failure"):
+            await router.abort_requests(["req-0", "req-2"], uid=None)
+
+        # Rank 0 stayed marked aborted; rank 2 was rolled back so retry re-dispatches only rank 2.
+        await router.abort_requests(["req-0", "req-2"], uid=None)
+
+        gate.set()
+        await asyncio.gather(task0, task2)
+
+    asyncio.run(_run())
+    assert workers[0].aborted_calls == [["req-0"]]
+    assert workers[2].aborted_calls == [["req-2"], ["req-2"]]
+    assert "req-0" not in router.aborted_requests
+    assert "req-2" not in router.aborted_requests

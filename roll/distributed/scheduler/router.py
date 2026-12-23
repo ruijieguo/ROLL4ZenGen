@@ -1116,10 +1116,24 @@ class EnvAffinityRouter(Router):
 
         if not abort_by_dp_rank:
             return
-        await asyncio.gather(*(
-            self.workers[dp_rank].abort_requests.remote(rids)
-            for dp_rank, rids in abort_by_dp_rank.items()
-        ))
+
+        async def _abort_rank(dp_rank: int, rids: List[str]):
+            try:
+                await self.workers[dp_rank].abort_requests.remote(rids)
+            except BaseException:
+                self.aborted_requests.difference_update(rids)
+                raise
+
+        results = await asyncio.gather(
+            *(
+                _abort_rank(dp_rank, rids)
+                for dp_rank, rids in abort_by_dp_rank.items()
+            ),
+            return_exceptions=True,
+        )
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
 
     async def abort_all(self, request_ids):
         await asyncio.gather(*(
