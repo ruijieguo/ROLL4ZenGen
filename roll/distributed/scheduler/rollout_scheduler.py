@@ -1,4 +1,5 @@
 import asyncio
+import math
 import random
 import time
 from dataclasses import dataclass, field
@@ -214,6 +215,20 @@ class GroupData:
     rollouts: List[DataProto] = field(default_factory=list)
     running_rollouts: int = 0 
 
+def _async_extra_steps(async_generation_ratio: Any) -> int:
+    """Validate async_generation_ratio (finite non-negative int/float) and return extra initial steps."""
+    if (
+        isinstance(async_generation_ratio, bool)
+        or not isinstance(async_generation_ratio, (int, float))
+        or not math.isfinite(async_generation_ratio)
+        or async_generation_ratio < 0
+    ):
+        raise ValueError(
+            f"async_generation_ratio must be a finite non-negative number, got {async_generation_ratio!r}"
+        )
+    return int(math.ceil(async_generation_ratio))
+
+
 class GroupQueue:
     def __init__(
         self,
@@ -232,6 +247,7 @@ class GroupQueue:
         self.group_size = group_size
         self.group_size_redundancy = group_size_redundancy
         self.max_traj_per_env = max_traj_per_env
+        _async_extra_steps(async_generation_ratio)
         self.async_generation_ratio = async_generation_ratio
         self.group_filter = group_filter
         self.group_filter_count = 0
@@ -274,7 +290,7 @@ class GroupQueue:
     def advance_step(self, step):
         if self.current_step is None:
             # first time into advance_step, generate extra groups for async training
-            for _ in range(self.async_generation_ratio):
+            for _ in range(_async_extra_steps(self.async_generation_ratio)):
                 self._advance_step(step)
         else:
             # remove outdated groups for async training

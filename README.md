@@ -68,6 +68,32 @@ Licensing is unchanged from upstream ROLL (Apache 2.0). Issues specific to these
 belong here; everything else belongs upstream at
 [alibaba/ROLL](https://github.com/alibaba/ROLL).
 
+### Opt-in Multi-Node Interactive RL Config Flags
+
+The `feat/multinode-interact-optin` line adds 10 opt-in configuration flags for multi-node
+`AgenticPipeline` interactive RL (all default to legacy upstream behavior when unset):
+
+| Flag | Default | Behavior when enabled |
+|---|---|---|
+| `strict_node_placement` | `False` | Pin each Ray placement group to a specific physical Ray node and require unique `NODE_RANK` `0..K-1`. |
+| `one_optimizer_step_per_rollout` | `False` | Merge all dynamic micro-batches per rollout into one optimizer step per `ppo_epoch` (requires `actor_train.use_dynamic_batching_in_train=True`). |
+| `resume_weights_only_hf` | `False` | Load full HF safetensors weights before strategy init, skip optimizer/RNG restore, and verify FP32 master weights for elastic `K`-change resume. |
+| `cleanup_checkpoint_root` | `False` | Extend old-checkpoint cleanup to `checkpoint_config.output_dir` across nodes while honoring Rise `.pins`, in-flight uploads, and per-node `.rise_hf_published.json` markers. |
+| `router_args.router_control_slots` | `0` | Extra `RouterManager` concurrency slots for control RPCs (`0`: legacy `env_num + 1`; `> 0`: `max(env_num + router_control_slots, 256)`). |
+| `router_args.prefer_local_node` | `False` | Prefer assigning new `EnvAffinityRouter` `uid`s to the least-loaded active `dp_rank` on `src_node_rank` before overflowing remotely. |
+| `train_env_manager.group_placement_mode` | `"contiguous"` | Set to `"group_round_robin"` to stripe environment groups evenly across worker nodes (`worker_rank = group_id % world_size`). |
+| `train_env_manager.num_worker_nodes` | `None` | Target worker node count for `group_round_robin` placement. |
+| `train_env_manager.proxy_host` | `"0.0.0.0"` | Bind host for `EnvironmentWorker`'s `ProxyServer` (use `"127.0.0.1"` for per-node loopback isolation). |
+| `train_env_manager.pin_workers_to_nodes` | `False` | Pin `EnvironmentWorker` actors to `deploy_pg["node_id"]` via hard `NodeAffinitySchedulingStrategy`. |
+
+**Float `async_generation_ratio` in `GroupQueue`:** `roll/distributed/scheduler/rollout_scheduler.py`
+accepts any finite non-negative `int` or `float` for `async_generation_ratio` (matching
+`generate_scheduler.py`). On initial `advance_step`, `GroupQueue` pre-creates
+`int(math.ceil(async_generation_ratio))` extra groups (`0` / `0.0` creates 0 extra groups for
+synchronous training; `0.5` and `1.0` each create 1 extra group), and rejects negative, `NaN`,
+`Inf`, `bool`, or non-numeric values with `ValueError`. Fractional floats require this patch;
+integral values remain compatible with older ROLL commits.
+
 ---
 
 ## 📢 News
