@@ -370,6 +370,111 @@ def _adapter_parameter_tensors(models: Sequence["torch.nn.Module"]) -> Dict[str,
     return found
 
 
+def _chunked_masters_match_values(
+    master: torch.Tensor, parameter: torch.Tensor, chunk_elements: int = 16 * 1024 * 1024
+) -> bool:
+    """Compare master and parameter slice chunk-by-chunk in parameter's dtype (bf16 rounding tolerance)."""
+    if master.shape != parameter.shape:
+        return False
+    if parameter.numel() > 1 and parameter.stride() == (0,):
+        return False
+    flat_master = master.detach().reshape(-1)
+    flat_param = parameter.detach().reshape(-1)
+    total = flat_master.numel()
+    for start in range(0, total, chunk_elements):
+        end = min(start + chunk_elements, total)
+        m_chunk = flat_master[start:end].to(dtype=flat_param.dtype).cpu()
+        p_chunk = flat_param[start:end].cpu()
+        if not torch.equal(m_chunk, p_chunk):
+            return False
+    return True
+
+
+def _cpu_master_leaf_pairs(leaf: Any) -> Dict[int, Tuple[torch.Tensor, torch.Tensor]]:
+    """Resolve ``(master, live_param_slice)`` for a CpuMasterWeightProvider-style leaf."""
+    if any(getattr(leaf, "shard_fp32_groups", None) or []):
+        raise ValueError("CPU master verification does not support FP32 model parameters")
+    hybrid = leaf.optimizer
+    param_to_fp32 = getattr(hybrid, "param_to_fp32_param", None) or {}
+    cpu_copies = getattr(hybrid, "gpu_params_map_cpu_copy", None) or {}
+    pairs: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
+    for index, group in enumerate(leaf.opt_group_ranges):
+        shards = leaf.shard_float16_groups[index]
+        if len(shards) != len(group["params"]):
+            raise ValueError("CPU master shard count does not match optimizer ranges")
+        for parameter, shard in zip(group["params"], shards):
+            master = param_to_fp32.get(shard)
+            if (
+                not isinstance(master, torch.Tensor)
+                or master.device.type != "cpu"
+                or master.dtype != torch.float32
+                or master.shape != shard.shape
+                or not master.is_contiguous()
+                or cpu_copies.get(shard) is not master
+            ):
+                raise ValueError("CPU master verification requires an authoritative CPU FP32 master for every shard")
+            buffer, dtype, bucket = leaf.model_param_gbuf_map[parameter]
+            interval = leaf.gbuf_ranges[buffer][dtype][bucket]["param_map"][parameter]["param"]
+            if not (0 <= interval.start < interval.end <= parameter.numel() and interval.end - interval.start == master.numel()):
+                raise ValueError("CPU master shard range does not match its parameter")
+            pairs[id(parameter)] = (master, parameter.detach().reshape(-1)[interval.start:interval.end])
+    return pairs
+
+
+def _verify_full_weight_masters(models: Sequence[Any], optimizer: Any) -> int:
+    """Verify every owned model parameter slice on this rank matches its fp32 master."""
+    named_params: Dict[str, torch.Tensor] = {}
+    for index, model in enumerate(models):
+        prefix = "" if len(models) == 1 else f"model{index}."
+        for name, parameter in model.named_parameters():
+            named_params[prefix + name] = parameter
+    if not named_params:
+        raise RuntimeError("no model parameters found for full weight master verification")
+
+    pairs: Dict[int, Tuple[torch.Tensor, Optional[torch.Tensor], bool]] = {}
+    leaves = getattr(optimizer, "chained_optimizers", None) or [optimizer]
+    for leaf in leaves:
+        is_cpu_master = (
+            getattr(getattr(leaf, "config", None), "offload_model_from_cpu_master", False)
+            and hasattr(leaf, "opt_group_ranges")
+            and hasattr(leaf, "model_param_gbuf_map")
+            and hasattr(leaf, "gbuf_ranges")
+        )
+        if is_cpu_master:
+            for pid, (master, expected_slice) in _cpu_master_leaf_pairs(leaf).items():
+                pairs[pid] = (master, expected_slice, True)
+        else:
+            for pid, (master, shard) in _optimizer_master_pairs(leaf).items():
+                pairs[pid] = (master, shard, False)
+
+    if not pairs:
+        raise RuntimeError("optimizer master parameters not found")
+
+    checked = 0
+    for key in sorted(named_params):
+        parameter = named_params[key]
+        entry = pairs.get(id(parameter))
+        if entry is None:
+            continue
+        master, shard_or_slice, is_direct_slice = entry
+        if not isinstance(master, torch.Tensor):
+            raise RuntimeError(f"fp32 master copy for parameter {key!r} is not a tensor")
+        if is_direct_slice:
+            expected = shard_or_slice
+        elif shard_or_slice is None:
+            expected = parameter
+        else:
+            expected = _live_slice(shard_or_slice, parameter)
+        if expected is None:
+            raise RuntimeError(
+                f"fp32 master copy for parameter {key!r} is paired with a shard that is not a view of the live parameter"
+            )
+        if not _chunked_masters_match_values(master, expected):
+            raise RuntimeError(f"fp32 master copy for parameter {key!r} does not match loaded HF weights")
+        checked += 1
+    return checked
+
+
 class MegatronInferStrategy(InferenceStrategy):
     strategy_name = "megatron_infer"
 
@@ -1791,9 +1896,10 @@ class MegatronTrainStrategy(MegatronInferStrategy, TrainStrategy):
         self.worker.rank_info.cp_rank = mpu.get_context_parallel_rank()
 
         logger.info(f"max steps pipeline {self.worker_config.training_args.max_steps}")
-        self.worker_config.training_args.max_steps = (
-            self.worker_config.training_args.max_steps // self.worker.rank_info.dp_size
-        )
+        if not getattr(self.worker.pipeline_config, "one_optimizer_step_per_rollout", False):
+            self.worker_config.training_args.max_steps = (
+                self.worker_config.training_args.max_steps // self.worker.rank_info.dp_size
+            )
         self.megatron_train_args.max_steps = self.worker_config.training_args.max_steps
         logger.info(f"max steps worker train {self.worker_config.training_args.max_steps}")
 
@@ -2146,6 +2252,28 @@ class MegatronTrainStrategy(MegatronInferStrategy, TrainStrategy):
             + (f" and completed {receipt_path}" if receipt_path else "")
         )
 
+    def verify_full_weights_match_masters(self) -> int:
+        """Verify all owned parameter slices match their fp32 optimizer masters without materializing the full model."""
+        checked = 0
+        local_error = None
+        try:
+            checked = _verify_full_weight_masters(self.models_unwrapped, self.optimizer)
+        except Exception as exc:
+            local_error = exc
+        if dist.is_initialized():
+            errors, payloads = agree_on_errors(local_error, checked)
+            if errors:
+                raise RuntimeError("full weights vs fp32 master check failed: " + "; ".join(errors[:3]))
+            total_checked = sum(int(p or 0) for p in payloads)
+        else:
+            if local_error is not None:
+                raise RuntimeError(f"full weights vs fp32 master check failed: {local_error}") from local_error
+            total_checked = checked
+        if total_checked == 0:
+            raise RuntimeError("full weights vs fp32 master check verified zero parameters across all ranks")
+        logger.info(f"resume_weights_only_hf: verified fp32 masters for {checked} local parameters")
+        return checked
+
     def save_checkpoint(self, save_dir, global_step, ckpt_id, tag="checkpoint", local_state_path=None, **kwargs):
         logger.info(f"save_dir: {save_dir}")
         if local_state_path is None:
@@ -2179,7 +2307,12 @@ class MegatronTrainStrategy(MegatronInferStrategy, TrainStrategy):
             if dist.is_initialized():
                 dist.barrier()
             if self.worker_config.checkpoint_config.get("async_upload", True) and not is_last_step:
-                self.thread_executor.submit(self.checkpoint_manager.upload, ckpt_id=ckpt_id, local_state_path=local_state_path)
+                future = self.thread_executor.submit(
+                    self.checkpoint_manager.upload, ckpt_id=ckpt_id, local_state_path=local_state_path
+                )
+                track_fn = getattr(self.worker, "track_upload_future", None)
+                if track_fn is not None:
+                    track_fn(int(global_step), future)
             else:
                 self.checkpoint_manager.upload(ckpt_id=ckpt_id, local_state_path=local_state_path)
             clear_memory(clear_host_memory=True)
@@ -2279,7 +2412,12 @@ class MegatronTrainStrategy(MegatronInferStrategy, TrainStrategy):
             dist.barrier()
 
         if self.worker_config.checkpoint_config.get("async_upload", True) and not is_last_step:
-            self.thread_executor.submit(self.checkpoint_manager.upload, ckpt_id=ckpt_id, local_state_path=local_state_path)
+            future = self.thread_executor.submit(
+                self.checkpoint_manager.upload, ckpt_id=ckpt_id, local_state_path=local_state_path
+            )
+            track_fn = getattr(self.worker, "track_upload_future", None)
+            if track_fn is not None:
+                track_fn(int(global_step), future)
         else:
             self.checkpoint_manager.upload(ckpt_id=ckpt_id, local_state_path=local_state_path)
 

@@ -1,7 +1,12 @@
 import inspect
+import json
+import math
 import os
+import re
+import shutil
 import threading
 import time
+import uuid
 from functools import partial
 from typing import Dict, Optional, Union, List
 
@@ -31,6 +36,165 @@ from roll.utils.nccl_suspend import resume_nccl_communicators
 from roll.utils.offload_states import OffloadStateType
 
 
+_HF_PUBLISHED_MARKER = ".rise_hf_published.json"
+_CKPT_STEP_RE = re.compile(r"^checkpoint-(\d+)$")
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _pin_text_active(text: str) -> bool:
+    stripped = text.strip()
+    if not stripped:
+        return True
+    if stripped.isascii() and stripped.isdigit():
+        pid = int(stripped)
+        return True if pid <= 0 else _pid_alive(pid)
+    try:
+        obj = json.loads(stripped)
+    except ValueError:
+        return True
+    if not isinstance(obj, dict):
+        return True
+    has_pid = "pid" in obj
+    has_exp = "expires_at" in obj
+    if not has_pid and not has_exp:
+        return True
+    now = time.time()
+    if has_pid:
+        pid = obj.get("pid")
+        if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+            return True
+        if _pid_alive(pid):
+            return True
+    if has_exp:
+        exp = obj.get("expires_at")
+        if isinstance(exp, bool) or not isinstance(exp, (int, float)) or not math.isfinite(exp):
+            return True
+        if exp > now:
+            return True
+    return False
+
+
+def _pin_entry_active(parent_path: str, name: str) -> bool:
+    target = os.path.join(parent_path, name)
+    try:
+        st = os.lstat(target)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    if os.path.islink(target):
+        return True
+    if os.path.isfile(target):
+        try:
+            with open(target, "r", encoding="utf-8") as fh:
+                return _pin_text_active(fh.read(65536))
+        except OSError:
+            return True
+    if os.path.isdir(target):
+        try:
+            for child in os.listdir(target):
+                if _pin_entry_active(target, child):
+                    return True
+            return False
+        except OSError:
+            return True
+    return st is not None
+
+
+def _is_checkpoint_pinned(step: int, ckpt_dirs: List[str], work_root: Optional[str] = None) -> bool:
+    ckpt_name = f"checkpoint-{step}"
+    for ckpt_dir in ckpt_dirs:
+        if os.path.exists(ckpt_dir) and _pin_entry_active(ckpt_dir, ".rise-pin"):
+            return True
+    resolved_root = work_root if work_root is not None else os.environ.get("RISE_WORK_ROOT", "")
+    if not resolved_root:
+        return False
+    pins_dir = os.path.join(resolved_root, ".pins")
+    if not os.path.lexists(pins_dir):
+        return False
+    if os.path.islink(pins_dir) or not os.path.isdir(pins_dir):
+        return True
+    root_real = os.path.realpath(resolved_root)
+    rel_keys = []
+    for ckpt_dir in ckpt_dirs:
+        rel = os.path.relpath(os.path.realpath(ckpt_dir), root_real)
+        if rel != ".." and not rel.startswith(".." + os.sep):
+            rel_keys.append(rel.replace(os.sep, "__"))
+    try:
+        entries = os.listdir(pins_dir)
+    except OSError:
+        return True
+    for entry in entries:
+        matches = (
+            entry == ckpt_name
+            or entry.endswith(f"__{ckpt_name}")
+            or any(key == entry or key.startswith(f"{entry}__") for key in rel_keys)
+        )
+        if matches and _pin_entry_active(pins_dir, entry):
+            return True
+    return False
+
+
+def _is_hf_only_config(pipeline_config, worker_config=None) -> bool:
+    cfg_source = worker_config if worker_config is not None else getattr(pipeline_config, "actor_train", None)
+    if cfg_source is None:
+        return False
+    training_args = getattr(cfg_source, "training_args", None)
+    strategy_args = getattr(cfg_source, "strategy_args", None)
+    strategy_cfg = getattr(strategy_args, "strategy_config", None) or {}
+    save_hf = bool(getattr(training_args, "save_hf_model", False) or strategy_cfg.get("save_hf_model", False))
+    save_only = bool(getattr(training_args, "save_only_model", False) or strategy_cfg.get("save_only_model", False))
+    return save_hf and save_only
+
+
+def _atomic_write_json(path: str, payload: Dict) -> None:
+    directory = os.path.dirname(path)
+    os.makedirs(directory, exist_ok=True)
+    tmp_path = f"{path}.tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write((json.dumps(payload, sort_keys=True) + "\n").encode("utf-8"))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _validate_resume_weights_only_hf(load_dir: str, pipeline_config, worker_config) -> None:
+    if getattr(pipeline_config, "use_critic", False):
+        raise RuntimeError("resume_weights_only_hf does not support use_critic=True")
+    if getattr(worker_config.model_args, "lora_target", None):
+        raise RuntimeError("resume_weights_only_hf does not support LoRA (lora_target is set)")
+    if not os.path.isdir(load_dir):
+        raise RuntimeError(f"resume_weights_only_hf checkpoint directory does not exist: {load_dir}")
+    for forbidden in ("adapter_config.json", "adapter_layout.json"):
+        if os.path.exists(os.path.join(load_dir, forbidden)):
+            raise RuntimeError(f"resume_weights_only_hf rejects adapter checkpoint containing {forbidden}: {load_dir}")
+    has_safetensors = any(
+        name.endswith(".safetensors") and os.path.isfile(os.path.join(load_dir, name))
+        for name in os.listdir(load_dir)
+    )
+    if not has_safetensors:
+        raise RuntimeError(f"resume_weights_only_hf found no .safetensors files in {load_dir}")
+
+
 class ActorWorker(Worker):
     # LoRA adapter whose weights are broadcast to the rollout side on model_update.
     rollout_adapter_name: str = "default"
@@ -40,9 +204,26 @@ class ActorWorker(Worker):
         self.tokenizer = None
         self.strategy: TrainStrategy = None
         self._logprobs_cache = {}
+        self._inflight_upload_lock = threading.Lock()
+        self._inflight_upload_steps = {}
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def initialize(self, pipeline_config):
+        resume_weights_only_hf = bool(getattr(pipeline_config, "resume_weights_only_hf", False))
+        load_dir = None
+        if pipeline_config.resume_from_checkpoint or pipeline_config.auto_resume:
+            ckpt_uri = None
+            if pipeline_config.auto_resume or pipeline_config.resume_from_checkpoint is True:
+                ckpt_uri = get_latest_ckpt(pipeline_config.checkpoint_config)
+            if ckpt_uri is None and isinstance(pipeline_config.resume_from_checkpoint, str):
+                ckpt_uri = pipeline_config.resume_from_checkpoint
+            if ckpt_uri:
+                load_dir = download_model(ckpt_uri)
+
+        if resume_weights_only_hf and load_dir:
+            _validate_resume_weights_only_hf(load_dir, pipeline_config, self.worker_config)
+            self.worker_config.model_args.model_name_or_path = load_dir
+
         super().initialize(pipeline_config)
 
         self.strategy = create_strategy(worker=self)
@@ -58,14 +239,14 @@ class ActorWorker(Worker):
             self.strategy.initialize(model_provider=default_actor_model_provider)
 
         self.tokenizer = self.strategy.tokenizer
-        if self.pipeline_config.resume_from_checkpoint or self.pipeline_config.auto_resume:
-            ckpt_uri = None
-            if self.pipeline_config.auto_resume or self.pipeline_config.resume_from_checkpoint is True:
-                ckpt_uri = get_latest_ckpt(self.pipeline_config.checkpoint_config)
-            if ckpt_uri is None and isinstance(self.pipeline_config.resume_from_checkpoint, str):
-                ckpt_uri = self.pipeline_config.resume_from_checkpoint
-            if ckpt_uri:
-                load_dir = download_model(ckpt_uri)
+        if load_dir:
+            if resume_weights_only_hf:
+                self.strategy.verify_full_weights_match_masters()
+                self.logger.info(
+                    f"{self.worker_name} resumed weights-only HF from {load_dir}: "
+                    "optimizer_reset=true, rng_reset=true"
+                )
+            else:
                 self.strategy.load_checkpoint(load_dir=load_dir, tag="checkpoint")
         self.logger.info(f"{self.worker_name} initialized")
 
@@ -93,12 +274,21 @@ class ActorWorker(Worker):
             backward_batch_size = (
                     per_device_train_batch_size * self.worker_config.training_args.gradient_accumulation_steps
             )
+            one_step = bool(getattr(self.pipeline_config, "one_optimizer_step_per_rollout", False))
             if self.worker_config.use_dynamic_batching_in_train:
+                if one_step:
+                    ga_steps = int(data.meta_info["num_micro_batchs"])
+                    if ga_steps <= 0:
+                        raise ValueError(
+                            f"one_optimizer_step_per_rollout requires positive num_micro_batchs, got {ga_steps}"
+                        )
+                else:
+                    ga_steps = self.worker_config.training_args.gradient_accumulation_steps
                 # TODO: support `keep_mini_batch`, The number of mini_batch may be smaller than original size
                 dataloader = make_mini_batch_iter_for_dynamic_batching(
                     data=data,
                     epochs=self.pipeline_config.ppo_epochs,
-                    ga_steps=self.worker_config.training_args.gradient_accumulation_steps,
+                    ga_steps=ga_steps,
                 )
             else:
                 dataloader = data.make_iterator(
@@ -108,16 +298,26 @@ class ActorWorker(Worker):
                     dataloader_kwargs={"shuffle": True},
                 )
 
+            planned_steps = (
+                self.pipeline_config.ppo_epochs
+                if (one_step and self.worker_config.use_dynamic_batching_in_train)
+                else data.batch.batch_size[0] * self.pipeline_config.ppo_epochs // backward_batch_size
+            )
+            actual_optimizer_steps = 0
             for batch_idx, backward_batch in tqdm(enumerate(dataloader),
                                                   desc=f"{self.worker_name} train global step {global_step}",
-                                                  total=data.batch.batch_size[0] * self.pipeline_config.ppo_epochs // backward_batch_size):
+                                                  total=planned_steps):
+                actual_optimizer_steps += 1
                 pg_metrics = self._run_strategy_train_step(backward_batch)
                 if self.worker_config.use_dynamic_batching_in_train or self.worker_config.use_sequence_packing:
                     pg_metrics = reduce_metrics(pg_metrics)
                 append_to_dict(metrics, pg_metrics)
 
             metrics["actor/lr"] = self.strategy.scheduler.get_last_lr()[0]
-            backward_steps = data.batch.batch_size[0] * self.pipeline_config.ppo_epochs // backward_batch_size
+            if one_step and self.worker_config.use_dynamic_batching_in_train:
+                backward_steps = actual_optimizer_steps
+            else:
+                backward_steps = data.batch.batch_size[0] * self.pipeline_config.ppo_epochs // backward_batch_size
             metrics["actor/backward_steps"] = backward_steps
 
             # Divide @sum metrics by backward_steps to get average
@@ -364,6 +564,129 @@ class ActorWorker(Worker):
         metrics.update({f"{metric_prefix}/{k}": v for k, v in exec_metrics.items()})
         output = DataProto(meta_info={"metrics": metrics})
         return output
+
+    def track_upload_future(self, step: int, future) -> None:
+        step = int(step)
+        lock = getattr(self, "_inflight_upload_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._inflight_upload_lock = lock
+        if not hasattr(self, "_inflight_upload_steps"):
+            self._inflight_upload_steps = {}
+        with lock:
+            self._inflight_upload_steps.setdefault(step, []).append(future)
+
+        def _prune(_fut):
+            with lock:
+                futs = self._inflight_upload_steps.get(step)
+                if not futs:
+                    return
+                remaining = [f for f in futs if not f.done()]
+                if remaining:
+                    self._inflight_upload_steps[step] = remaining
+                else:
+                    self._inflight_upload_steps.pop(step, None)
+
+        if hasattr(future, "add_done_callback"):
+            future.add_done_callback(_prune)
+
+    def _active_inflight_upload_steps(self) -> set:
+        inflight = getattr(self, "_inflight_upload_steps", None)
+        if not inflight:
+            return set()
+        if not isinstance(inflight, dict):
+            return {int(s) for s in inflight}
+        lock = getattr(self, "_inflight_upload_lock", None)
+        active = set()
+        ctx = lock if lock is not None else threading.Lock()
+        with ctx:
+            for step in list(inflight.keys()):
+                remaining = [f for f in inflight[step] if not f.done()]
+                if remaining:
+                    inflight[step] = remaining
+                    active.add(int(step))
+                else:
+                    inflight.pop(step, None)
+        return active
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def get_inflight_upload_steps(self) -> List[int]:
+        return sorted(self._active_inflight_upload_steps())
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def mark_hf_published(self, ckpt_id: str) -> Optional[str]:
+        if getattr(self, "local_rank", 0) != 0:
+            return None
+        ckpt_root = (getattr(self.pipeline_config, "checkpoint_config", None) or {}).get("output_dir")
+        if not ckpt_root:
+            ckpt_root = self.pipeline_config.output_dir
+        marker_path = os.path.join(ckpt_root, ckpt_id, _HF_PUBLISHED_MARKER)
+        _atomic_write_json(
+            marker_path,
+            {
+                "ckpt_id": ckpt_id,
+                "node_rank": int(os.environ.get("NODE_RANK", 0)),
+                "published_at": time.time(),
+            },
+        )
+        return marker_path
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def cleanup_old_checkpoints(self, steps_to_delete: List[int]) -> Dict[str, List[int]]:
+        if not getattr(self.pipeline_config, "cleanup_checkpoint_root", False):
+            return {"deleted": [], "skipped": list(steps_to_delete)}
+        if getattr(self, "local_rank", 0) != 0:
+            return {"deleted": [], "skipped": []}
+        inflight = self._active_inflight_upload_steps()
+        ckpt_root = (getattr(self.pipeline_config, "checkpoint_config", None) or {}).get("output_dir")
+        output_dir = getattr(self.pipeline_config, "output_dir", None)
+        is_hf_only = _is_hf_only_config(self.pipeline_config, self.worker_config)
+        deleted: List[int] = []
+        skipped: List[int] = []
+        for raw_step in steps_to_delete:
+            step = int(raw_step)
+            ckpt_name = f"checkpoint-{step}"
+            if step in inflight:
+                skipped.append(step)
+                continue
+            candidate_dirs: List[str] = []
+            if ckpt_root:
+                root_ckpt = os.path.join(ckpt_root, ckpt_name)
+                if os.path.exists(root_ckpt):
+                    candidate_dirs.append(root_ckpt)
+            if output_dir and os.path.isdir(output_dir):
+                for subdir in os.listdir(output_dir):
+                    subdir_path = os.path.join(output_dir, subdir)
+                    if not os.path.isdir(subdir_path):
+                        continue
+                    ckpt_dir = os.path.join(subdir_path, ckpt_name)
+                    if os.path.exists(ckpt_dir):
+                        candidate_dirs.append(ckpt_dir)
+            if not candidate_dirs:
+                continue
+            if _is_checkpoint_pinned(step, candidate_dirs):
+                skipped.append(step)
+                continue
+            if is_hf_only and ckpt_root:
+                marker_path = os.path.join(ckpt_root, ckpt_name, _HF_PUBLISHED_MARKER)
+                if not os.path.isfile(marker_path):
+                    skipped.append(step)
+                    continue
+            removed_any = False
+            failed = False
+            for ckpt_dir in candidate_dirs:
+                try:
+                    shutil.rmtree(ckpt_dir)
+                    removed_any = True
+                    self.logger.info(f"Deleted old checkpoint: {ckpt_dir}")
+                except Exception as exc:
+                    failed = True
+                    self.logger.warning(f"Failed to delete checkpoint {ckpt_dir}: {exc}")
+            if failed:
+                skipped.append(step)
+            elif removed_any:
+                deleted.append(step)
+        return {"deleted": deleted, "skipped": skipped}
 
 
 class InferWorker(Worker):

@@ -313,6 +313,24 @@ class BaseConfig(ScheduleConfig):
             "help": "Pin each placement group to a specific physical Ray node and require unique NODE_RANK 0..K-1."
         },
     )
+    one_optimizer_step_per_rollout: bool = field(
+        default=False,
+        metadata={
+            "help": "When dynamic batching is enabled, merge all micro-batches per rollout into one optimizer step per ppo_epoch."
+        },
+    )
+    resume_weights_only_hf: bool = field(
+        default=False,
+        metadata={
+            "help": "Load full HF safetensors weights before strategy initialization, skip optimizer/RNG restore, and verify fp32 masters."
+        },
+    )
+    cleanup_checkpoint_root: bool = field(
+        default=False,
+        metadata={
+            "help": "Extend checkpoint cleanup to checkpoint_config['output_dir'] across nodes while honoring Rise pins, in-flight uploads, and HF publish markers."
+        },
+    )
     model_download_type: Optional[str] = field(
         default=None,
         metadata={"help": "snapshot_download func source type, such as MODELSCOPE, HUGGINGFACE_HUB."},
@@ -951,13 +969,16 @@ class PPOConfig(BaseConfig):
         )
         # 没有除dp_size，需要在分布式环境初始化后再除
         # 先计算总的训练步数，最后再除以 backward_batch_size
-        self.actor_train.training_args.max_steps = max(1, (
-            max_steps
-            * self.rollout_batch_size
-            * self.actor_infer.generating_args.num_return_sequences
-            * self.ppo_epochs
-            // actor_backward_batch_size
-        ))
+        if getattr(self, "one_optimizer_step_per_rollout", False):
+            self.actor_train.training_args.max_steps = max(1, max_steps * self.ppo_epochs)
+        else:
+            self.actor_train.training_args.max_steps = max(1, (
+                max_steps
+                * self.rollout_batch_size
+                * self.actor_infer.generating_args.num_return_sequences
+                * self.ppo_epochs
+                // actor_backward_batch_size
+            ))
         self.critic.training_args.max_steps = max(1, (
             max_steps
             * self.rollout_batch_size
