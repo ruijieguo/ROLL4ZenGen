@@ -970,6 +970,10 @@ class PPOConfig(BaseConfig):
         # 没有除dp_size，需要在分布式环境初始化后再除
         # 先计算总的训练步数，最后再除以 backward_batch_size
         if getattr(self, "one_optimizer_step_per_rollout", False):
+            if not getattr(self.actor_train, "use_dynamic_batching_in_train", False):
+                raise ValueError(
+                    "one_optimizer_step_per_rollout=True requires actor_train.use_dynamic_batching_in_train=True"
+                )
             self.actor_train.training_args.max_steps = max(1, max_steps * self.ppo_epochs)
         else:
             self.actor_train.training_args.max_steps = max(1, (

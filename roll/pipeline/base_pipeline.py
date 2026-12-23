@@ -277,8 +277,16 @@ class BasePipeline:
         training_args = getattr(worker_cfg, "training_args", None)
         strategy_args = getattr(worker_cfg, "strategy_args", None)
         strategy_cfg = getattr(strategy_args, "strategy_config", None) or {}
-        save_hf = bool(getattr(training_args, "save_hf_model", False) or strategy_cfg.get("save_hf_model", False))
-        save_only = bool(getattr(training_args, "save_only_model", False) or strategy_cfg.get("save_only_model", False))
+        save_hf = bool(
+            strategy_cfg["save_hf_model"]
+            if "save_hf_model" in strategy_cfg
+            else getattr(training_args, "save_hf_model", False)
+        )
+        save_only = bool(
+            strategy_cfg["save_only_model"]
+            if "save_only_model" in strategy_cfg
+            else getattr(training_args, "save_only_model", False)
+        )
         return save_hf and save_only
 
     def _active_inflight_upload_steps(self) -> set:
@@ -355,6 +363,8 @@ class BasePipeline:
 
             if is_hf_only:
                 actor_train = getattr(self, "actor_train", None)
+                if actor_train is not None and hasattr(actor_train, "wait_for_upload"):
+                    actor_train.wait_for_upload(global_step)
                 if actor_train is not None and hasattr(actor_train, "mark_hf_published"):
                     actor_train.mark_hf_published(ckpt_id=ckpt_id)
 
@@ -422,6 +432,7 @@ class BasePipeline:
         inflight_steps = self._active_inflight_upload_steps()
         is_hf_only = self._is_hf_only_checkpoint()
         eligible_for_workers: List[int] = []
+        driver_deletable: Dict[int, List[str]] = {}
 
         for step in steps_to_delete:
             if step in inflight_steps:
@@ -447,19 +458,30 @@ class BasePipeline:
             eligible_for_workers.append(step)
             if is_hf_only and ckpt_root:
                 root_ckpt = os.path.join(ckpt_root, ckpt_name)
-                if os.path.isdir(root_ckpt) and not os.path.isfile(os.path.join(root_ckpt, _HF_PUBLISHED_MARKER)):
+                if not os.path.isfile(os.path.join(root_ckpt, _HF_PUBLISHED_MARKER)):
                     logger.info(f"Skipping local cleanup for checkpoint-{step}: HF publish marker missing")
                     continue
-            for ckpt_dir in candidate_dirs:
-                try:
-                    shutil.rmtree(ckpt_dir)
-                    logger.info(f"Deleted old checkpoint: {ckpt_dir}")
-                except Exception as e:
-                    logger.warning(f"Failed to delete checkpoint {ckpt_dir}: {e}")
+            driver_deletable[step] = candidate_dirs
 
+        worker_skipped = set()
         actor_train = getattr(self, "actor_train", None)
         if eligible_for_workers and actor_train is not None and hasattr(actor_train, "cleanup_old_checkpoints"):
-            actor_train.cleanup_old_checkpoints(steps_to_delete=eligible_for_workers)
+            worker_results = actor_train.cleanup_old_checkpoints(steps_to_delete=eligible_for_workers) or []
+            for res in worker_results:
+                if isinstance(res, dict):
+                    worker_skipped.update(int(s) for s in (res.get("skipped") or []))
+
+        for step, candidate_dirs in driver_deletable.items():
+            if step in worker_skipped:
+                logger.info(f"Skipping local cleanup for checkpoint-{step}: skipped by worker")
+                continue
+            for ckpt_dir in candidate_dirs:
+                if os.path.exists(ckpt_dir):
+                    try:
+                        shutil.rmtree(ckpt_dir)
+                        logger.info(f"Deleted old checkpoint: {ckpt_dir}")
+                    except Exception as e:
+                        logger.warning(f"Failed to delete checkpoint {ckpt_dir}: {e}")
 
     def download_models(self, *clusters: Cluster):
         node2pg: Dict[str, PlacementGroup] = {}

@@ -818,7 +818,7 @@ def test_one_optimizer_step_per_rollout_merges_microbatches_and_aligns_set_max_s
     assert out_off.meta_info["metrics"]["actor/backward_steps"] == 12
 
     # PPOConfig.set_max_steps(5) alignment.
-    def make_ppo(one_step: bool, ppo_epochs: int = 1):
+    def make_ppo(one_step: bool, ppo_epochs: int = 1, use_dynamic_batching: bool = True):
         return SimpleNamespace(
             max_steps=100,
             rollout_batch_size=20,
@@ -826,12 +826,23 @@ def test_one_optimizer_step_per_rollout_merges_microbatches_and_aligns_set_max_s
             one_optimizer_step_per_rollout=one_step,
             actor_infer=SimpleNamespace(generating_args=SimpleNamespace(num_return_sequences=1)),
             actor_train=SimpleNamespace(
-                training_args=SimpleNamespace(per_device_train_batch_size=1, gradient_accumulation_steps=1, max_steps=0)
+                use_dynamic_batching_in_train=use_dynamic_batching,
+                training_args=SimpleNamespace(per_device_train_batch_size=1, gradient_accumulation_steps=1, max_steps=0),
             ),
             critic=SimpleNamespace(
                 training_args=SimpleNamespace(per_device_train_batch_size=1, gradient_accumulation_steps=1, max_steps=0)
             ),
         )
+
+    # Fail closed when one_optimizer_step_per_rollout=True and use_dynamic_batching_in_train=False.
+    ppo_invalid = make_ppo(one_step=True, ppo_epochs=1, use_dynamic_batching=False)
+    with pytest.raises(ValueError, match="use_dynamic_batching_in_train"):
+        base_cfg_mod.PPOConfig.set_max_steps(ppo_invalid, 5)
+
+    w_invalid, _ = make_worker(one_step=True, ppo_epochs=1)
+    w_invalid.worker_config.use_dynamic_batching_in_train = False
+    with pytest.raises(ValueError, match="use_dynamic_batching_in_train"):
+        w_invalid.train_step(_DataObj())
 
     ppo_on = make_ppo(one_step=True, ppo_epochs=1)
     base_cfg_mod.PPOConfig.set_max_steps(ppo_on, 5)
@@ -1268,6 +1279,115 @@ def test_hf_publish_marker_and_cleanup_respects_real_rise_pins_and_inflight_uplo
     assert 7 in w_rank1.get_inflight_upload_steps()
     submitted_fut.set_result(None)
     assert 7 not in w_rank1.get_inflight_upload_steps()
+
+    # Override precedence: strategy_config overrides training_args even when False.
+    override_cfg = SimpleNamespace(
+        training_args=SimpleNamespace(save_hf_model=True, save_only_model=True),
+        strategy_args=SimpleNamespace(strategy_config={"save_hf_model": False}),
+    )
+    assert worker_mod._is_hf_only_config(None, override_cfg) is False
+    pipe.actor_train = SimpleNamespace(worker_config=override_cfg)
+    assert pipe._is_hf_only_checkpoint() is False
+    override_only_cfg = SimpleNamespace(
+        training_args=SimpleNamespace(save_hf_model=True, save_only_model=True),
+        strategy_args=SimpleNamespace(strategy_config={"save_only_model": False}),
+    )
+    assert worker_mod._is_hf_only_config(None, override_only_cfg) is False
+    pipe.actor_train = SimpleNamespace(worker_config=override_only_cfg)
+    assert pipe._is_hf_only_checkpoint() is False
+
+    # BasePipeline._cleanup_old_checkpoints must NOT bypass marker guard when ckpt_root/checkpoint-<step> is missing.
+    assert not (ckpt_root / "checkpoint-0").exists()
+    (output_dir / "pipeline" / "checkpoint-0").mkdir(parents=True, exist_ok=True)
+    pipe.pipeline_config.cleanup_checkpoint_root = True
+    pipe.actor_train = SimpleNamespace(
+        worker_config=w_rank0.worker_config,
+        get_inflight_upload_steps=lambda: [],
+        cleanup_old_checkpoints=lambda steps_to_delete: [w_rank0.cleanup_old_checkpoints(steps_to_delete)],
+    )
+    pipe._cleanup_old_checkpoints()
+    assert (output_dir / "pipeline" / "checkpoint-0").exists()
+
+    # BasePipeline.do_checkpoint waits for async worker uploads before mark_hf_published
+    # and never writes .rise_hf_published.json if a worker upload fails.
+    monkeypatch.setattr(
+        bp_mod.DataProto,
+        "materialize_concat",
+        staticmethod(lambda data_refs, timeout=None: SimpleNamespace(meta_info={"metrics": {}})),
+    )
+    def _make_do_ckpt_pipeline(worker_obj, ckpt_dir: Path, out_dir: Path):
+        p = bp_mod.BasePipeline.__new__(bp_mod.BasePipeline)
+        p.pipeline_config = SimpleNamespace(
+            max_steps=10,
+            save_steps=1,
+            max_ckpt_to_keep=0,
+            output_dir=str(out_dir),
+            checkpoint_config={"output_dir": str(ckpt_dir), "async_upload": True},
+            cleanup_checkpoint_root=True,
+        )
+        p.state = SimpleNamespace(
+            log_history=[{}],
+            save_to_json=lambda save_dir, tag: None,
+            save_rng_state=lambda save_dir, tag: None,
+        )
+        p.checkpoint_clusters = [
+            SimpleNamespace(world_size=1, do_checkpoint=lambda global_step, is_last_step, blocking: ["ref"])
+        ]
+        p.checkpoint_manager = SimpleNamespace(
+            init_register_counter=lambda n: None,
+            upload=lambda ckpt_id, local_state_path: None,
+        )
+        p.executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        p.resume_futures = []
+        p._inflight_upload_steps = {}
+        p.actor_train = SimpleNamespace(
+            worker_config=worker_obj.worker_config,
+            wait_for_upload=lambda step: worker_obj.wait_for_upload(step),
+            mark_hf_published=lambda ckpt_id: worker_obj.mark_hf_published(ckpt_id),
+            get_inflight_upload_steps=lambda: [worker_obj.get_inflight_upload_steps()],
+            cleanup_old_checkpoints=lambda steps_to_delete: [worker_obj.cleanup_old_checkpoints(steps_to_delete)],
+        )
+        return p
+
+    # Case A: in-flight worker upload -> marker must NOT exist until future finishes.
+    w_wait = make_worker(local_rank=0)
+    w_wait._failed_upload_errors = {}
+    inflight_8 = concurrent.futures.Future()
+    w_wait.track_upload_future(8, inflight_8)
+    p_wait = _make_do_ckpt_pipeline(w_wait, ckpt_root, output_dir)
+    ckpt8_marker = ckpt_root / "checkpoint-8" / ".rise_hf_published.json"
+    errors_bg: list[BaseException] = []
+
+    def _run_ckpt_8():
+        try:
+            p_wait.do_checkpoint(global_step=8, is_last_step=False)
+        except BaseException as exc:
+            errors_bg.append(exc)
+
+    t = threading.Thread(target=_run_ckpt_8)
+    t.start()
+    time.sleep(0.05)
+    assert not ckpt8_marker.exists()
+    assert t.is_alive()
+    inflight_8.set_result(None)
+    t.join(timeout=5.0)
+    assert not t.is_alive()
+    assert not errors_bg
+    assert ckpt8_marker.is_file()
+    p_wait.executor.shutdown(wait=True)
+
+    # Case B: failed worker upload (already pruned by callback!) -> do_checkpoint raises, marker NOT written.
+    w_fail = make_worker(local_rank=0)
+    w_fail._failed_upload_errors = {}
+    failed_9 = concurrent.futures.Future()
+    w_fail.track_upload_future(9, failed_9)
+    failed_9.set_exception(OSError("disk full"))
+    assert 9 not in w_fail.get_inflight_upload_steps()
+    p_fail = _make_do_ckpt_pipeline(w_fail, ckpt_root, output_dir)
+    with pytest.raises(RuntimeError, match="disk full"):
+        p_fail.do_checkpoint(global_step=9, is_last_step=False)
+    assert not (ckpt_root / "checkpoint-9" / ".rise_hf_published.json").exists()
+    p_fail.executor.shutdown(wait=True)
 
 
 def test_omegaconf_to_dacite_agentic_config_accepts_all_new_r1_r4_fields(monkeypatch, tmp_path):

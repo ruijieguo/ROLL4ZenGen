@@ -153,8 +153,16 @@ def _is_hf_only_config(pipeline_config, worker_config=None) -> bool:
     training_args = getattr(cfg_source, "training_args", None)
     strategy_args = getattr(cfg_source, "strategy_args", None)
     strategy_cfg = getattr(strategy_args, "strategy_config", None) or {}
-    save_hf = bool(getattr(training_args, "save_hf_model", False) or strategy_cfg.get("save_hf_model", False))
-    save_only = bool(getattr(training_args, "save_only_model", False) or strategy_cfg.get("save_only_model", False))
+    save_hf = bool(
+        strategy_cfg["save_hf_model"]
+        if "save_hf_model" in strategy_cfg
+        else getattr(training_args, "save_hf_model", False)
+    )
+    save_only = bool(
+        strategy_cfg["save_only_model"]
+        if "save_only_model" in strategy_cfg
+        else getattr(training_args, "save_only_model", False)
+    )
     return save_hf and save_only
 
 
@@ -206,6 +214,7 @@ class ActorWorker(Worker):
         self._logprobs_cache = {}
         self._inflight_upload_lock = threading.Lock()
         self._inflight_upload_steps = {}
+        self._failed_upload_errors = {}
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def initialize(self, pipeline_config):
@@ -275,6 +284,10 @@ class ActorWorker(Worker):
                     per_device_train_batch_size * self.worker_config.training_args.gradient_accumulation_steps
             )
             one_step = bool(getattr(self.pipeline_config, "one_optimizer_step_per_rollout", False))
+            if one_step and not self.worker_config.use_dynamic_batching_in_train:
+                raise ValueError(
+                    "one_optimizer_step_per_rollout=True requires use_dynamic_batching_in_train=True"
+                )
             if self.worker_config.use_dynamic_batching_in_train:
                 if one_step:
                     ga_steps = int(data.meta_info["num_micro_batchs"])
@@ -565,19 +578,32 @@ class ActorWorker(Worker):
         output = DataProto(meta_info={"metrics": metrics})
         return output
 
-    def track_upload_future(self, step: int, future) -> None:
-        step = int(step)
+    def _ensure_upload_tracking(self):
         lock = getattr(self, "_inflight_upload_lock", None)
         if lock is None:
             lock = threading.Lock()
             self._inflight_upload_lock = lock
         if not hasattr(self, "_inflight_upload_steps"):
             self._inflight_upload_steps = {}
+        if not hasattr(self, "_failed_upload_errors"):
+            self._failed_upload_errors = {}
+        return lock
+
+    def track_upload_future(self, step: int, future) -> None:
+        step = int(step)
+        lock = self._ensure_upload_tracking()
         with lock:
             self._inflight_upload_steps.setdefault(step, []).append(future)
 
-        def _prune(_fut):
+        def _prune(done_fut):
+            exc = None
+            try:
+                exc = done_fut.exception()
+            except BaseException as err:
+                exc = err
             with lock:
+                if exc is not None:
+                    self._failed_upload_errors.setdefault(step, []).append(exc)
                 futs = self._inflight_upload_steps.get(step)
                 if not futs:
                     return
@@ -589,6 +615,42 @@ class ActorWorker(Worker):
 
         if hasattr(future, "add_done_callback"):
             future.add_done_callback(_prune)
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL, clear_cache=False)
+    def wait_for_upload(self, step: int) -> None:
+        step = int(step)
+        lock = self._ensure_upload_tracking()
+        errors: List[BaseException] = []
+        while True:
+            with lock:
+                pending = list(self._inflight_upload_steps.get(step) or [])
+                if not pending:
+                    recorded = list(self._failed_upload_errors.get(step) or [])
+                    break
+            for fut in pending:
+                try:
+                    fut.result()
+                except BaseException as exc:
+                    errors.append(exc)
+            with lock:
+                cur = self._inflight_upload_steps.get(step)
+                if cur:
+                    remaining = [f for f in cur if not f.done()]
+                    if remaining:
+                        self._inflight_upload_steps[step] = remaining
+                    else:
+                        self._inflight_upload_steps.pop(step, None)
+        with lock:
+            if errors:
+                existing = self._failed_upload_errors.setdefault(step, [])
+                for err in errors:
+                    if err not in existing:
+                        existing.append(err)
+            all_errors = list(self._failed_upload_errors.get(step) or recorded)
+        if all_errors:
+            raise RuntimeError(
+                f"async upload failed for checkpoint-{step}: {all_errors[0]}"
+            ) from all_errors[0]
 
     def _active_inflight_upload_steps(self) -> set:
         inflight = getattr(self, "_inflight_upload_steps", None)
