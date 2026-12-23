@@ -593,13 +593,20 @@ class RolloutScheduler(RolloutMockMixin):
             mode
         )
 
+        router_control_slots = getattr(config.router_args, "router_control_slots", 0) or 0
+        router_max_concurrency = (
+            max(env_num + router_control_slots, 256)
+            if router_control_slots > 0
+            else env_num + 1  # reserve extra one for suspend/resume
+        )
+
         self.router_manager = ray.remote(RouterManager).options(
                 name=f"RouterManager-{self.env_manager_config.name}-{mode}",
                 scheduling_strategy=NodeAffinitySchedulingStrategy(
                     node_id=ray.get_runtime_context().get_node_id(),
                     soft=False,
                 ),
-                max_concurrency = env_num + 1 # reserve extra one for suspend/resume
+                max_concurrency=router_max_concurrency,
             ).remote(actor_cluster=self.infer_cluster, router_args=config.router_args, num_gpus_per_node=config.num_gpus_per_node)
 
         self.es_manager: Any = Cluster(

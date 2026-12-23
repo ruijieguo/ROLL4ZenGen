@@ -59,6 +59,25 @@ class RouterArguments:
             )
         },
     )
+    router_control_slots: int = field(
+        default=0,
+        metadata={
+            "help": (
+                "Extra concurrency slots reserved on RouterManager for control calls. "
+                "0 preserves legacy max_concurrency = env_num + 1; "
+                "> 0 sets max_concurrency = max(env_num + router_control_slots, 256)."
+            )
+        },
+    )
+    prefer_local_node: bool = field(
+        default=False,
+        metadata={
+            "help": (
+                "When enabled, EnvAffinityRouter prefers assigning a new uid to the least-loaded "
+                "active dp_rank on src_node_rank, overflowing only if no local dp_rank is active."
+            )
+        },
+    )
 
 @dataclass
 class ScheduleConfig:

@@ -7,7 +7,7 @@ import httpx
 import weakref
 from abc import abstractmethod
 from collections import defaultdict
-from typing import Any, Dict, List, Set
+from typing import Any, Dict, List, Optional, Set
 from urllib.parse import quote
 
 import numpy as np
@@ -145,7 +145,11 @@ class RouterManager:
             proxy = SglangProxy(proxy, meta)
         return RouterClient(proxy, meta)
 
-    async def generate_request(self, payload, request_id, uid):
+    async def generate_request(self, payload, request_id, uid, src_node_rank: Optional[int] = None):
+        if src_node_rank is not None:
+            return await self.router.generate_request(
+                payload=payload, request_id=request_id, uid=uid, src_node_rank=src_node_rank
+            )
         return await self.router.generate_request(payload=payload, request_id=request_id, uid=uid)
 
     async def abort_requests(self, request_ids, uid):
@@ -450,7 +454,7 @@ class RouterProxy:
     Proxy to RouterManager
     """
     @abstractmethod
-    async def generate_request(self, payload, request_id, uid):
+    async def generate_request(self, payload, request_id, uid, src_node_rank: Optional[int] = None):
         pass
 
     @abstractmethod
@@ -461,7 +465,10 @@ class RouterProxy:
     async def on_request_routed(self, request_id):
         pass
 
-    def generate_request_sync(self, payload, request_id, uid):
+    async def abort_requests(self, request_ids, uid):
+        raise NotImplementedError
+
+    def generate_request_sync(self, payload, request_id, uid, src_node_rank: Optional[int] = None):
         raise NotImplementedError
 
     def on_send_request_sync(self, request_id):
@@ -470,11 +477,18 @@ class RouterProxy:
     def on_request_routed_sync(self, request_id):
         raise NotImplementedError
 
+    def abort_requests_sync(self, request_ids, uid):
+        raise NotImplementedError
+
 class InprocProxy(RouterProxy):
     def __init__(self, router_manager: RouterManager):
         self.router_manager = router_manager
 
-    async def generate_request(self, payload, request_id, uid):
+    async def generate_request(self, payload, request_id, uid, src_node_rank: Optional[int] = None):
+        if src_node_rank is not None:
+            return await self.router_manager.generate_request(
+                payload=payload, request_id=request_id, uid=uid, src_node_rank=src_node_rank
+            )
         return await self.router_manager.generate_request(payload=payload, request_id=request_id, uid=uid)
 
     async def on_send_request(self, request_id):
@@ -483,11 +497,18 @@ class InprocProxy(RouterProxy):
     async def on_request_routed(self, request_id):
         return await self.router_manager.on_request_routed(request_id)
 
+    async def abort_requests(self, request_ids, uid):
+        return await self.router_manager.abort_requests(request_ids, uid)
+
 class RayProxy(RouterProxy):
     def __init__(self, router_manager: RouterManager):
         self.router_manager = router_manager
 
-    async def generate_request(self, payload, request_id, uid):
+    async def generate_request(self, payload, request_id, uid, src_node_rank: Optional[int] = None):
+        if src_node_rank is not None:
+            return await self.router_manager.generate_request.remote(
+                payload=payload, request_id=request_id, uid=uid, src_node_rank=src_node_rank
+            )
         return await self.router_manager.generate_request.remote(payload=payload, request_id=request_id, uid=uid)
 
     async def on_send_request(self, request_id):
@@ -496,7 +517,16 @@ class RayProxy(RouterProxy):
     async def on_request_routed(self, request_id):
         return await self.router_manager.on_request_routed.remote(request_id)
 
-    def generate_request_sync(self, payload, request_id, uid):
+    async def abort_requests(self, request_ids, uid):
+        return await self.router_manager.abort_requests.remote(request_ids, uid)
+
+    def generate_request_sync(self, payload, request_id, uid, src_node_rank: Optional[int] = None):
+        if src_node_rank is not None:
+            return ray.get(
+                self.router_manager.generate_request.remote(
+                    payload=payload, request_id=request_id, uid=uid, src_node_rank=src_node_rank
+                )
+            )
         return ray.get(self.router_manager.generate_request.remote(payload=payload, request_id=request_id, uid=uid))
 
     def on_send_request_sync(self, request_id):
@@ -504,6 +534,9 @@ class RayProxy(RouterProxy):
 
     def on_request_routed_sync(self, request_id):
         return ray.get(self.router_manager.on_request_routed.remote(request_id))
+
+    def abort_requests_sync(self, request_ids, uid):
+        return ray.get(self.router_manager.abort_requests.remote(request_ids, uid))
 
 class SglangProxy(RouterProxy):
     def __init__(self, proxy: RouterProxy, router_meta):
@@ -514,7 +547,7 @@ class SglangProxy(RouterProxy):
         self.client = httpx.AsyncClient(timeout=httpx.Timeout(None))
         self.client_sync = httpx.Client(timeout=httpx.Timeout(None))
 
-    async def generate_request(self, payload, request_id, uid):
+    async def generate_request(self, payload, request_id, uid, src_node_rank: Optional[int] = None):
         from roll.distributed.strategy.sglang_strategy import postprocess_generate
         assert "multi_modal_data" not in payload
         url = f"http://{self.router_ip}:{self.router_port}/generate"
@@ -530,7 +563,10 @@ class SglangProxy(RouterProxy):
     async def on_request_routed(self, request_id):
         return await self.proxy.on_request_routed(request_id)
 
-    def generate_request_sync(self, payload, request_id, uid):
+    async def abort_requests(self, request_ids, uid):
+        return await self.proxy.abort_requests(request_ids, uid)
+
+    def generate_request_sync(self, payload, request_id, uid, src_node_rank: Optional[int] = None):
         from roll.distributed.strategy.sglang_strategy import postprocess_generate
         assert "multi_modal_data" not in payload
         url = f"http://{self.router_ip}:{self.router_port}/generate"
@@ -545,6 +581,9 @@ class SglangProxy(RouterProxy):
 
     def on_request_routed_sync(self, request_id):
         return self.proxy.on_request_routed_sync(request_id)
+
+    def abort_requests_sync(self, request_ids, uid):
+        return self.proxy.abort_requests_sync(request_ids, uid)
 
 class RouterClient:
     def __init__(self, proxy, meta):
@@ -672,7 +711,7 @@ class RouterClient:
 
         return output_data
 
-    async def generate_request(self, req: DataProto, request_id, uid):
+    async def generate_request(self, req: DataProto, request_id, uid, src_node_rank: Optional[int] = None):
         """
         Request format is adapted for sglang generate (specificly, use rid rather than request_id),
         which can be directly used by SglangRouter.
@@ -686,23 +725,39 @@ class RouterClient:
         if not await self.proxy.on_send_request(request_id):
             return None # shutdown
         try:
-            response = await self.proxy.generate_request(payload=payload, request_id=request_id, uid=uid)
+            if src_node_rank is not None:
+                response = await self.proxy.generate_request(
+                    payload=payload, request_id=request_id, uid=uid, src_node_rank=src_node_rank
+                )
+            else:
+                response = await self.proxy.generate_request(payload=payload, request_id=request_id, uid=uid)
         finally:
             await self.proxy.on_request_routed(request_id)
 
         return self._postprocess_generate(req, response)
 
-    def generate_request_sync(self, req: DataProto, request_id, uid):
+    def generate_request_sync(self, req: DataProto, request_id, uid, src_node_rank: Optional[int] = None):
         payload, request_id = self._preprocess_generate(req, request_id)
 
         if not self.proxy.on_send_request_sync(request_id):
             return None # shutdown
         try:
-            response = self.proxy.generate_request_sync(payload=payload, request_id=request_id, uid=uid)
+            if src_node_rank is not None:
+                response = self.proxy.generate_request_sync(
+                    payload=payload, request_id=request_id, uid=uid, src_node_rank=src_node_rank
+                )
+            else:
+                response = self.proxy.generate_request_sync(payload=payload, request_id=request_id, uid=uid)
         finally:
             self.proxy.on_request_routed_sync(request_id)
 
         return self._postprocess_generate(req, response)
+
+    async def abort_requests(self, request_ids, uid):
+        return await self.proxy.abort_requests(request_ids, uid)
+
+    def abort_requests_sync(self, request_ids, uid):
+        return self.proxy.abort_requests_sync(request_ids, uid)
 
 class Router:
     def __init__(self, router_manager, workers, model_path, router_args: RouterArguments):
@@ -716,7 +771,7 @@ class Router:
         pass
 
     @abstractmethod
-    async def generate_request(self, payload, request_id, uid):
+    async def generate_request(self, payload, request_id, uid, src_node_rank: Optional[int] = None):
         pass
 
     @abstractmethod
@@ -784,7 +839,7 @@ class SglangRouter(Router):
         await wait_sglang_router_ready(self.router_process, f"http://{self.router_ip}:{self.router_port}")
         await wait_sglang_router_workflow(f"http://{self.router_ip}:{self.router_port}", self.worker_urls)
 
-    async def generate_request(self, payload, request_id, uid):
+    async def generate_request(self, payload, request_id, uid, src_node_rank: Optional[int] = None):
         raise RuntimeError("SglangRouter.generate_request is not expected to be called directly, use RouterClient.")
 
     async def abort_requests(self, request_ids, uid):
@@ -908,7 +963,7 @@ class PromptAffinityRouter(Router):
     def __repr__(self):
         return f"worker loads: {self.worker_loads}"
 
-    async def generate_request(self, payload, request_id, uid):
+    async def generate_request(self, payload, request_id, uid, src_node_rank: Optional[int] = None):
         credit = payload["sampling_params"]["n"]
         dp_rank = None
         if uid not in self.id_to_dp_rank:
@@ -1004,19 +1059,27 @@ class EnvAffinityRouter(Router):
         self.src_rank2_dp_rank = {}
         self.request_id_2_src_rank: Dict[str, int] = {}  # Reverse lookup for abort
         self.running_requests: List[set[str]] = [set() for _ in range(len(self.workers))]
+        self.aborted_requests: Set[str] = set()
         self.worker_iter = itertools.cycle(range(len(self.workers)))
 
         # Active DP ranks for request routing
         self.active_dp_ranks: Set[int] = set(range(len(self.workers)))  # All ranks initially active
         self.routing_lock = asyncio.Lock()  # Protect routing updates
 
-    async def generate_request(self, payload, request_id, uid):
+        self.prefer_local_node = bool(getattr(self.router_args, "prefer_local_node", False))
+        self.dp_rank_to_node_rank: Dict[int, int] = {}
+        if self.prefer_local_node:
+            router_manager = self.router_manager_ref()
+            if router_manager is not None and hasattr(router_manager, "actor_cluster"):
+                self.dp_rank_to_node_rank = router_manager.actor_cluster.dp_rank_to_node_rank()
+
+    async def generate_request(self, payload, request_id, uid, src_node_rank: Optional[int] = None):
         src_rank = uid
         # Atomic routing assignment under lock to prevent TOCTOU race with shrink/expand
         async with self.routing_lock:
             # Least-loaded dispatch
             if src_rank not in self.src_rank2_dp_rank:
-                dp_rank = self._get_least_active_dp_rank()
+                dp_rank = self._get_least_active_dp_rank(src_node_rank=src_node_rank)
                 self.src_rank2_dp_rank[src_rank] = dp_rank
             dp_rank = self.src_rank2_dp_rank[src_rank]
 
@@ -1026,12 +1089,37 @@ class EnvAffinityRouter(Router):
         try:
             return await self.workers[dp_rank].generate_request.remote(payload)
         finally:
-            self.running_requests[dp_rank].remove(request_id)
+            self.running_requests[dp_rank].discard(request_id)
             # Cleanup tracking (on both success and abort paths)
             self.request_id_2_src_rank.pop(request_id, None)
+            self.aborted_requests.discard(request_id)
 
     async def abort_requests(self, request_ids, uid):
-        raise NotImplementedError
+        if not request_ids:
+            return
+        abort_by_dp_rank: Dict[int, List[str]] = defaultdict(list)
+        for request_id in request_ids:
+            if request_id in self.aborted_requests:
+                continue
+            dp_rank = None
+            for rank, running in enumerate(self.running_requests):
+                if request_id in running:
+                    dp_rank = rank
+                    break
+            if dp_rank is None and request_id in self.request_id_2_src_rank:
+                src_rank = self.request_id_2_src_rank[request_id]
+                dp_rank = self.src_rank2_dp_rank.get(src_rank)
+            if dp_rank is None:
+                continue
+            self.aborted_requests.add(request_id)
+            abort_by_dp_rank[dp_rank].append(request_id)
+
+        if not abort_by_dp_rank:
+            return
+        await asyncio.gather(*(
+            self.workers[dp_rank].abort_requests.remote(rids)
+            for dp_rank, rids in abort_by_dp_rank.items()
+        ))
 
     async def abort_all(self, request_ids):
         await asyncio.gather(*(
@@ -1040,7 +1128,7 @@ class EnvAffinityRouter(Router):
             if self.running_requests[dp_rank]
         ))
 
-    def _get_least_active_dp_rank(self) -> int:
+    def _get_least_active_dp_rank(self, src_node_rank: Optional[int] = None) -> int:
         """Find DP rank with fewest assigned src_ranks (environments).
 
         Returns:
@@ -1056,6 +1144,13 @@ class EnvAffinityRouter(Router):
         candidate_ranks = list(self.active_dp_ranks)
         if not candidate_ranks:
             raise RuntimeError("No active DP ranks")
+        if self.prefer_local_node and src_node_rank is not None:
+            local_ranks = [
+                r for r in candidate_ranks
+                if self.dp_rank_to_node_rank.get(r) == src_node_rank
+            ]
+            if local_ranks:
+                candidate_ranks = local_ranks
         # todo optimization: (yangpeng) not efficient, better to use counter for this
         # Count src_ranks per dp_rank
         src_rank_count = defaultdict(int)

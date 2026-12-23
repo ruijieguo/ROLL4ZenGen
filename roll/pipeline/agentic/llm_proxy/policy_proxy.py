@@ -29,7 +29,21 @@ class PolicyProxy(BaseLLMProxy):
         lm_input.meta_info["generation_config"] = generation_config
         lm_input.meta_info["pad_to_seq_len"] = False
         src_rank = lm_input.meta_info.pop("src_rank")
-        response_data: Optional[DataProto] = self.router_client.generate_request_sync(req=lm_input, request_id=None, uid=src_rank)
+        request_id = lm_input.meta_info.pop("request_id", None)
+        src_node_rank = lm_input.meta_info.pop("src_node_rank", None)
+        if src_node_rank is not None:
+            response_data: Optional[DataProto] = self.router_client.generate_request_sync(
+                req=lm_input,
+                request_id=request_id,
+                uid=src_rank,
+                src_node_rank=src_node_rank,
+            )
+        else:
+            response_data: Optional[DataProto] = self.router_client.generate_request_sync(
+                req=lm_input,
+                request_id=request_id,
+                uid=src_rank,
+            )
 
         if response_data is None or not is_report_data_finished(response_data):
             return None
@@ -61,3 +75,6 @@ class PolicyProxy(BaseLLMProxy):
         lm_output.meta_info = request_repeat.meta_info
         lm_output.meta_info.pop("generation_config", None)
         return lm_output
+
+    def abort_requests(self, request_ids: List[str], uid: Any):
+        return self.router_client.abort_requests_sync(request_ids=request_ids, uid=uid)
