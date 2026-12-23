@@ -135,6 +135,12 @@ class ResourceManager:
                         f"strict_node_placement=True requires unique node_ranks covering "
                         f"0..{self.num_nodes - 1}, got {self.node_ranks}."
                     )
+                if self.node_ranks[0] != 0:
+                    raise RuntimeError(
+                        f"strict_node_placement=True requires Ray head node "
+                        f"({selected_nodes[0]['NodeID']!r}) to report node_rank=0, "
+                        f"got node_ranks={self.node_ranks}."
+                    )
             elif self.node_ranks.count(0) > 1:
                 # NODE_RANK environment variable is not set in the cluster, so a default value is used for NODE_RANK.
                 self.node_ranks = list(range(len(self.placement_groups)))

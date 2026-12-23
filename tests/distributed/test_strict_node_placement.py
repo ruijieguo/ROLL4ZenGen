@@ -411,6 +411,26 @@ def test_strict_node_placement_rejects_duplicate_node_ranks(monkeypatch):
         env.rm_mod.ResourceManager(8, 2, strict_node_placement=True)
 
 
+def test_strict_node_placement_rejects_head_not_rank_zero(monkeypatch):
+    env = _load_target_modules(monkeypatch)
+    nodes = [
+        {
+            "NodeID": "node-head",
+            "Alive": True,
+            "Resources": {"GPU": 8, "CPU": 64, "node:__internal_head__": 1.0},
+        },
+        {
+            "NodeID": "node-a",
+            "Alive": True,
+            "Resources": {"GPU": 8, "CPU": 128, "node:10.0.0.11": 1.0},
+        },
+    ]
+    _setup_ray_mocks(monkeypatch, env, nodes=nodes, available_gpu=16, node_ranks=[1, 0])
+
+    with pytest.raises(RuntimeError, match="node_rank=0"):
+        env.rm_mod.ResourceManager(8, 2, strict_node_placement=True)
+
+
 def test_default_non_strict_preserves_legacy_k1_and_4key_dicts(monkeypatch):
     env = _load_target_modules(monkeypatch)
     nodes = [
@@ -553,7 +573,15 @@ def test_base_config_default_and_base_pipeline_passthrough(monkeypatch):
         def __init__(self, **kwargs):
             seen_kwargs.append(kwargs)
 
+    monkeypatch.delenv("ROLL_TAG_GPU_TYPE", raising=False)
+    monkeypatch.delenv("ROLL_OTEL_ENABLED", raising=False)
     monkeypatch.setattr(env.base_pipeline_mod, "ResourceManager", _RecordingRM)
+    monkeypatch.setattr(env.base_pipeline_mod, "set_seed", lambda seed=0: None)
+    monkeypatch.setattr(
+        env.base_pipeline_mod, "CheckpointManager", lambda **kw: SimpleNamespace(**kw)
+    )
+    monkeypatch.setattr(env.base_pipeline_mod, "create_tracker", lambda *a, **kw: None)
+    monkeypatch.setattr(env.base_pipeline_mod, "init_transfer_backend", lambda *a, **kw: None)
     cfg = SimpleNamespace(
         seed=42,
         num_nodes=2,
