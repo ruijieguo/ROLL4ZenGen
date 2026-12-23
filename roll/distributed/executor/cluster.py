@@ -184,8 +184,20 @@ class Cluster:
                 assert self.worker_config.max_concurrency == 1
                 max_concurrency = 1
 
+            if getattr(self.worker_config, "pin_workers_to_nodes", False) and deploy_pg.get("node_id"):
+                from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
+
+                scheduling_strategy = NodeAffinitySchedulingStrategy(
+                    node_id=deploy_pg["node_id"],
+                    soft=False,
+                )
+            else:
+                scheduling_strategy = PlacementGroupSchedulingStrategy(
+                    placement_group=deploy_pg["placement_group"]
+                )
+
             worker_options = {
-                "scheduling_strategy": PlacementGroupSchedulingStrategy(placement_group=deploy_pg["placement_group"]),
+                "scheduling_strategy": scheduling_strategy,
                 "name": worker_name,
                 "namespace": RAY_NAMESPACE,
                 "runtime_env": runtime_env,

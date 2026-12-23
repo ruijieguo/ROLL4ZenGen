@@ -145,19 +145,55 @@ class EnvManagerConfig(WorkerConfig):
         default="roll.pipeline.agentic.agentic_pipeline.GroupFilter",
         metadata={"help": "Group level filter function. Return false to filter out group."},
     )
+    group_placement_mode: Literal["contiguous", "group_round_robin"] = field(
+        default="contiguous",
+        metadata={"help": "How env groups are assigned to workers: 'contiguous' or 'group_round_robin'."},
+    )
+    num_worker_nodes: Optional[int] = field(
+        default=None,
+        metadata={"help": "Target worker node count for group_round_robin placement."},
+    )
+    proxy_host: str = field(
+        default="0.0.0.0",
+        metadata={"help": "Host address for EnvironmentWorker's ProxyServer."},
+    )
+    pin_workers_to_nodes: bool = field(
+        default=False,
+        metadata={"help": "Pin workers to deploy_pg['node_id'] via hard NodeAffinitySchedulingStrategy."},
+    )
 
     def __post_init__(self):
         """
         根据es config计算world_size
         """
-        if self.max_env_num_per_worker <= 0:
-            self.max_env_num_per_worker = self.num_env_groups * self.final_group_size
-            logger.warning("all env in one worker by default, you can set max_env_num_per_worker to scale env.")
-        logger.info(f"max_env_num_per_worker: {self.max_env_num_per_worker}")
+        if self.group_placement_mode not in ("contiguous", "group_round_robin"):
+            raise ValueError(
+                f"Invalid group_placement_mode={self.group_placement_mode!r}; "
+                "expected 'contiguous' or 'group_round_robin'."
+            )
+        if self.num_worker_nodes is not None and self.num_worker_nodes < 1:
+            raise ValueError(f"num_worker_nodes must be >= 1 when specified, got {self.num_worker_nodes}.")
 
-        self.world_size = (
-            self.num_env_groups * self.final_group_size + self.max_env_num_per_worker - 1
-        ) // self.max_env_num_per_worker
+        if self.group_placement_mode == "group_round_robin":
+            effective_worker_nodes = 1 if self.num_worker_nodes is None else self.num_worker_nodes
+            self.world_size = max(1, min(effective_worker_nodes, self.num_env_groups))
+            max_groups_per_worker = (self.num_env_groups + self.world_size - 1) // self.world_size
+            min_env_num_per_worker = max_groups_per_worker * self.final_group_size
+            if self.max_env_num_per_worker < min_env_num_per_worker:
+                self.max_env_num_per_worker = min_env_num_per_worker
+            logger.info(
+                f"group_round_robin: num_worker_nodes={effective_worker_nodes}, "
+                f"world_size={self.world_size}, max_env_num_per_worker={self.max_env_num_per_worker}"
+            )
+        else:
+            if self.max_env_num_per_worker <= 0:
+                self.max_env_num_per_worker = self.num_env_groups * self.final_group_size
+                logger.warning("all env in one worker by default, you can set max_env_num_per_worker to scale env.")
+            logger.info(f"max_env_num_per_worker: {self.max_env_num_per_worker}")
+
+            self.world_size = (
+                self.num_env_groups * self.final_group_size + self.max_env_num_per_worker - 1
+            ) // self.max_env_num_per_worker
         self.env_configs: Optional[Dict[int, Dict[int, Dict]]] = None
         """
         worker_rank: 
@@ -417,7 +453,11 @@ class AgenticConfig(PPOConfig):
                         "group_seed": group_seeds[group_id],
                     }
                 )
-                worker_rank = env_id // max_env_num_per_worker
+                if env_manager_config.group_placement_mode == "group_round_robin":
+                    worker_rank = group_id % env_manager_config.world_size
+                    entry["node_rank"] = worker_rank
+                else:
+                    worker_rank = env_id // max_env_num_per_worker
                 env_configs[worker_rank][env_id] = DictConfig(entry)
                 logger.info(
                     f"[ENV CONFIG] tag: {tag}, group_id: {group_id}, group_seeds: {group_seeds[group_id]}, env_id: {env_id}"

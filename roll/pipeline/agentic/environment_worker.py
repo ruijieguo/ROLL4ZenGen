@@ -1,6 +1,8 @@
 import asyncio
 import copy
+import inspect
 import os
+import stat
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Dict, Optional
@@ -19,6 +21,35 @@ from roll.pipeline.agentic.agentic_config import EnvManagerConfig
 from roll.utils.checkpoint_manager import download_model
 from roll.utils.import_utils import safe_import_class
 from roll.pipeline.agentic.proxy.proxy_server import ProxyServer
+
+
+def _validate_bridge_secret_file(secret_file: str) -> None:
+    try:
+        st = os.lstat(secret_file)
+    except OSError as exc:
+        raise RuntimeError(
+            f"cannot stat RISE_INTERACT_BRIDGE_SECRET_FILE: {type(exc).__name__}"
+        ) from None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise RuntimeError(
+            "RISE_INTERACT_BRIDGE_SECRET_FILE must point to a regular non-symlink file"
+        )
+    if os.name == "posix" and stat.S_IMODE(st.st_mode) != 0o600:
+        raise RuntimeError(
+            "RISE_INTERACT_BRIDGE_SECRET_FILE must have 0600 permissions"
+        )
+
+
+def _accepts_executor_pool(env_manager_cls) -> bool:
+    try:
+        sig = inspect.signature(env_manager_cls)
+    except (TypeError, ValueError):
+        return False
+    param = sig.parameters.get("executor_pool")
+    return param is not None and param.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    )
 
 
 class EnvironmentWorker(Worker):
@@ -42,6 +73,9 @@ class EnvironmentWorker(Worker):
         self.output_queue = None
         self.mode = "train"
         self.proxy_server: Optional[ProxyServer] = None
+        self._proxy_executor: Optional[ThreadPoolExecutor] = None
+        self._rollout_loop_started: bool = False
+        self._rollout_loop_finished: bool = False
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL, clear_cache=False)
     async def initialize(self,
@@ -51,6 +85,10 @@ class EnvironmentWorker(Worker):
                    collator: Optional[callable] = None,
                    mode: str = "train"):
         super().initialize(pipeline_config)
+
+        secret_file = os.environ.get("RISE_INTERACT_BRIDGE_SECRET_FILE", "").strip()
+        if secret_file:
+            _validate_bridge_secret_file(secret_file)
 
         self.output_queue = output_queue
         self.mode = mode
@@ -67,7 +105,8 @@ class EnvironmentWorker(Worker):
         if needs_proxy:
             # Create and start proxy server for any env that uses ProxyEnvManager
             proxy_port = self.get_free_port()
-            self.proxy_server = ProxyServer(host="0.0.0.0", port=proxy_port)
+            proxy_host = getattr(self.worker_config, "proxy_host", "0.0.0.0")
+            self.proxy_server = ProxyServer(host=proxy_host, port=proxy_port)
             self.proxy_server.start(timeout=30)
             self.logger.info(f"Proxy server started at: {self.proxy_server.url}")
 
@@ -101,18 +140,26 @@ class EnvironmentWorker(Worker):
             extra_data_provider = None
             if processor is not None and isinstance(processor, ProcessorMixin):
                 extra_data_provider = get_extra_data_provider(model_name_or_path, processor=processor)
-            return env_id, env_manager_cls(
-                worker_config=self.worker_config,
-                pipeline_config=pipeline_config,
-                env_config=env_config,
-                tokenizer=tokenizer,  # https://github.com/huggingface/tokenizers/issues/537
-                processor=processor,
-                generate_scheduler=generate_scheduler,
-                output_queue=output_queue,
-                thread_lock=self.thread_lock,
-                mode=mode,
-                extra_data_provider=extra_data_provider,
-            )
+            manager_kwargs = {
+                "worker_config": self.worker_config,
+                "pipeline_config": pipeline_config,
+                "env_config": env_config,
+                "tokenizer": tokenizer,  # https://github.com/huggingface/tokenizers/issues/537
+                "processor": processor,
+                "generate_scheduler": generate_scheduler,
+                "output_queue": output_queue,
+                "thread_lock": self.thread_lock,
+                "mode": mode,
+                "extra_data_provider": extra_data_provider,
+            }
+            if _accepts_executor_pool(env_manager_cls):
+                with self.thread_lock:
+                    if self._proxy_executor is None:
+                        self._proxy_executor = ThreadPoolExecutor(
+                            max_workers=max(len(self.env_configs), 8)
+                        )
+                    manager_kwargs["executor_pool"] = self._proxy_executor
+            return env_id, env_manager_cls(**manager_kwargs)
         with ThreadPoolExecutor(max_workers=min(len(self.env_configs), 64)) as executor:
             futures = [
                 executor.submit(create_env_manager, env_id, env_config)
@@ -142,7 +189,10 @@ class EnvironmentWorker(Worker):
         os.environ["WORKER_NAME"] = f"EnvironmentWorker_{self.rank}"
         
         loop = asyncio.get_event_loop()
-        pool = ThreadPoolExecutor(max_workers=len(self.env_managers))
+        with self.thread_lock:
+            self._rollout_loop_started = True
+            self._rollout_loop_finished = False
+        pool = ThreadPoolExecutor(max_workers=max(len(self.env_managers), 1))
         
         def run_with_profiler(env_manager, data_proto):
             with local_profiler():
@@ -151,16 +201,24 @@ class EnvironmentWorker(Worker):
         def run_without_profiler(env_manager, data_proto):
             return env_manager.run_rollout_loop(data_proto)
         
-        tasks = []
-        for env_id, env_manager in self.env_managers.items():
-            # Only profile the first env_manager (env_id=0) on rank=0
-            run_func = run_without_profiler
-            if self.rank == 0 and env_id == 0:
-                run_func = run_with_profiler
-            tasks.append(loop.run_in_executor(pool, run_func, env_manager, DataProto(meta_info={"seed": seed})))
-        
-        await asyncio.gather(*tasks)
-        pool.shutdown()
+        try:
+            tasks = []
+            for env_id, env_manager in self.env_managers.items():
+                # Only profile the first env_manager (env_id=0) on rank=0
+                run_func = run_without_profiler
+                if self.rank == 0 and env_id == 0:
+                    run_func = run_with_profiler
+                tasks.append(loop.run_in_executor(pool, run_func, env_manager, DataProto(meta_info={"seed": seed})))
+            
+            await asyncio.gather(*tasks)
+        finally:
+            pool.shutdown()
+            with self.thread_lock:
+                self._rollout_loop_finished = True
+                proxy_executor = self._proxy_executor
+                self._proxy_executor = None
+            if proxy_executor is not None:
+                proxy_executor.shutdown(wait=True)
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL, clear_cache=False)
     async def update_step(self, global_step, trace_meta):
@@ -176,3 +234,12 @@ class EnvironmentWorker(Worker):
         if self.proxy_server:
             self.proxy_server.stop()
             self.logger.info("Proxy server stopped")
+
+        # Fallback cleanup only when run_rollout_loop never started or already exited.
+        with self.thread_lock:
+            proxy_executor = None
+            if not self._rollout_loop_started or self._rollout_loop_finished:
+                proxy_executor = self._proxy_executor
+                self._proxy_executor = None
+        if proxy_executor is not None:
+            proxy_executor.shutdown(wait=True)

@@ -39,7 +39,10 @@ class ProxyServer:
         """
         self.host = host
         self.port = self._find_available_port(port) if port == 0 else port
-        self.url = f"http://{self._get_public_ip()}:{self.port}"
+        if host in ("127.0.0.1", "localhost", "::1"):
+            self.url = f"http://{host}:{self.port}"
+        else:
+            self.url = f"http://{self._get_public_ip()}:{self.port}"
 
         self.app: Optional[FastAPI] = None
         self.server_instance: Optional[uvicorn.Server] = None
