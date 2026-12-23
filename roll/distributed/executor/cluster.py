@@ -120,6 +120,9 @@ class Cluster:
             target["gpu_ranks"].sort()
         return list(node_targets.values())
 
+    def dp_rank_to_node_rank(self) -> Dict[int, int]:
+        return {rank: int(pgs[0]["node_rank"]) for rank, pgs in self.rank2placement_groups.items()}
+
     @property
     def worker_rank_info(self) -> List[RankInfo]:
         if not self._worker_rank_info or not self.initialized:
@@ -167,6 +170,8 @@ class Cluster:
             if "ROLL_LOG_DIR" in os.environ:
                 env_vars["ROLL_LOG_DIR"] = os.environ["ROLL_LOG_DIR"]
             env_vars.update(self.worker_config.system_envs)
+            if getattr(self.resource_manager, "strict_node_placement", False) or self.resource_manager.num_nodes > 1:
+                env_vars["NODE_RANK"] = str(deploy_pg["node_rank"])
 
             runtime_env = RuntimeEnv(env_vars=env_vars)
             self.worker_config.resource_placement_groups = pgs

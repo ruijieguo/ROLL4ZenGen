@@ -288,6 +288,12 @@ class BaseConfig(ScheduleConfig):
                     "Ensure that GPU resource allocation aligns with the request in a multi-node setup."
         }
     )
+    strict_node_placement: bool = field(
+        default=False,
+        metadata={
+            "help": "Pin each placement group to a specific physical Ray node and require unique NODE_RANK 0..K-1."
+        },
+    )
     model_download_type: Optional[str] = field(
         default=None,
         metadata={"help": "snapshot_download func source type, such as MODELSCOPE, HUGGINGFACE_HUB."},

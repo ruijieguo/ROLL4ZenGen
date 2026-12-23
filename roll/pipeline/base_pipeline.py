@@ -34,7 +34,9 @@ class BasePipeline:
         set_seed(seed=pipeline_config.seed)
         self.pipeline_config = pipeline_config
         self.resource_manager = ResourceManager(
-            num_nodes=self.pipeline_config.num_nodes, num_gpus_per_node=self.pipeline_config.num_gpus_per_node
+            num_nodes=self.pipeline_config.num_nodes,
+            num_gpus_per_node=self.pipeline_config.num_gpus_per_node,
+            strict_node_placement=getattr(self.pipeline_config, "strict_node_placement", False),
         )
         self.state = WorkerState()
         self.checkpoint_manager = CheckpointManager(checkpoint_config=self.pipeline_config.checkpoint_config, register=True)
