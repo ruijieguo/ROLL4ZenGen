@@ -499,23 +499,25 @@ def test_3arg_router_subclasses_and_default_control_slots_zero_preserved(monkeyp
 
     proxy = _ThreeArgProxy()
     client = RouterClient(proxy, {"strategy_name": "vllm", "eos_token_id": 2, "pad_token_id": 0})
-    req = mods.data_proto_cls(
-        batch={
-            "input_ids": mods.tensor_fn([[1, 2]]),
-            "attention_mask": mods.tensor_fn([[1, 1]]),
-        },
-        meta_info={
-            "generation_config": {
-                "num_return_sequences": 1,
-                "max_new_tokens": 4,
-                "temperature": 1.0,
-                "top_p": 1.0,
-                "top_k": -1,
-                "repetition_penalty": 1.0,
-                "stop_strings": None,
-            }
-        },
-    )
+    req_data = {
+        "input_ids": mods.tensor_fn([[1, 2]]),
+        "attention_mask": mods.tensor_fn([[1, 1]]),
+    }
+    req_meta = {
+        "generation_config": {
+            "num_return_sequences": 1,
+            "max_new_tokens": 4,
+            "temperature": 1.0,
+            "top_p": 1.0,
+            "top_k": -1,
+            "repetition_penalty": 1.0,
+            "stop_strings": None,
+        }
+    }
+    if hasattr(mods.data_proto_cls, "from_single_dict"):
+        req = mods.data_proto_cls.from_single_dict(req_data, meta_info=req_meta)
+    else:
+        req = mods.data_proto_cls(batch=req_data, meta_info=req_meta)
     asyncio.run(client.generate_request(req, request_id="rid-a", uid=7))
     client.generate_request_sync(req, request_id="rid-s", uid=7)
     assert proxy.calls == [("async", "rid-a", 7), ("sync", "rid-s", 7)]
