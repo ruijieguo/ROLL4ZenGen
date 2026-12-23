@@ -1,4 +1,5 @@
 import dataclasses
+import re
 from collections import defaultdict
 from typing import Dict, List, Tuple, Optional
 
@@ -7,6 +8,14 @@ from ray.util.placement_group import PlacementGroup
 
 from roll.platforms import current_platform
 from roll.utils.ray_utils import get_visible_gpus, get_node_rank
+
+_NODE_IP_KEY_RE = re.compile(r"node:(?!__internal_head__\b)[^\s'\",;\]}]+")
+
+
+def _sanitize_resource_key(key: str) -> str:
+    if key.startswith("node:") and key != "node:__internal_head__":
+        return "node:<redacted>"
+    return _NODE_IP_KEY_RE.sub("node:<redacted>", key)
 
 
 def _node_pin_resource_key(node: Dict) -> str:
@@ -17,9 +26,10 @@ def _node_pin_resource_key(node: Dict) -> str:
         key for key in resources if key.startswith("node:") and key != "node:__internal_head__"
     )
     if not node_ip_keys:
+        sanitized_keys = sorted(_sanitize_resource_key(k) for k in resources)
         raise RuntimeError(
             f"strict_node_placement=True could not find a 'node:<ip>' pinning resource "
-            f"for Ray node {node.get('NodeID')!r}; available keys: {sorted(resources)}."
+            f"for Ray node {node.get('NodeID')!r}; available keys: {sanitized_keys}."
         )
     if len(node_ip_keys) > 1:
         node_addr = node.get("NodeManagerAddress")

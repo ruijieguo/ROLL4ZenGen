@@ -765,3 +765,92 @@ def test_env_affinity_abort_requests_retries_after_rpc_failure(monkeypatch):
     assert workers[2].aborted_calls == [["req-2"], ["req-2"]]
     assert "req-0" not in router.aborted_requests
     assert "req-2" not in router.aborted_requests
+
+
+def test_env_affinity_abort_requests_locks_state_but_releases_during_rpc(monkeypatch):
+    mods = _load_target_modules(monkeypatch)
+    gen_gate = asyncio.Event()
+    rpc_entered = asyncio.Event()
+    rpc_release = asyncio.Event()
+    lock_held_during_rpc = {"value": None}
+    lock_held_during_rollback = {"value": None}
+
+    workers = [_FakeWorker(i, gate=gen_gate) for i in range(2)]
+    router, _router_manager = _make_env_router(
+        mods,
+        workers=workers,
+        dp_rank_to_node_rank={0: 0, 1: 1},
+        prefer_local_node=True,
+    )
+
+    class _TrackingLock:
+        def __init__(self, real_lock):
+            self._real = real_lock
+            self.held = False
+            self.enter_count = 0
+
+        async def __aenter__(self):
+            await self._real.__aenter__()
+            self.held = True
+            self.enter_count += 1
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            self.held = False
+            return await self._real.__aexit__(exc_type, exc, tb)
+
+        def locked(self):
+            return self._real.locked()
+
+    async def _slow_failing_abort(request_ids):
+        lock_held_during_rpc["value"] = router.routing_lock.locked()
+        rpc_entered.set()
+        await rpc_release.wait()
+        workers[0].aborted_calls.append(list(request_ids))
+        raise RuntimeError("abort boom")
+
+    workers[0].abort_requests = _FakeRemoteMethod(_slow_failing_abort)
+
+    async def _run():
+        await router.initialize()
+        tracking_lock = _TrackingLock(router.routing_lock)
+        router.routing_lock = tracking_lock
+
+        gen_task = asyncio.create_task(
+            router.generate_request(payload={"turn": 1}, request_id="req-lock", uid=1, src_node_rank=0)
+        )
+        while "req-lock" not in router.running_requests[0]:
+            await asyncio.sleep(0)
+
+        # Hold routing_lock to simulate an active shrink/rebalance mutation.
+        async with tracking_lock:
+            before_enter = tracking_lock.enter_count
+            abort_task = asyncio.create_task(router.abort_requests(["req-lock"], uid=1))
+            await asyncio.sleep(0.02)
+            assert not abort_task.done()
+            assert workers[0].aborted_calls == []
+
+        await asyncio.wait_for(rpc_entered.wait(), timeout=2.0)
+        assert lock_held_during_rpc["value"] is False
+        assert tracking_lock.enter_count >= before_enter + 1
+
+        # Concurrent rebalance/shrink sees routing_lock unlocked while RPC is in flight.
+        async with tracking_lock:
+            enter_before_release = tracking_lock.enter_count
+            rpc_release.set()
+            await asyncio.sleep(0.02)
+            assert not abort_task.done()
+            assert "req-lock" in router.aborted_requests
+            lock_held_during_rollback["value"] = tracking_lock.locked()
+
+        with pytest.raises(RuntimeError, match="abort boom"):
+            await asyncio.wait_for(abort_task, timeout=2.0)
+
+        assert lock_held_during_rollback["value"] is True
+        assert tracking_lock.enter_count >= enter_before_release + 1
+        assert "req-lock" not in router.aborted_requests
+
+        gen_gate.set()
+        await gen_task
+
+    asyncio.run(_run())

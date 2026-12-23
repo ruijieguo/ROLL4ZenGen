@@ -1082,9 +1082,8 @@ class EnvAffinityRouter(Router):
                 dp_rank = self._get_least_active_dp_rank(src_node_rank=src_node_rank)
                 self.src_rank2_dp_rank[src_rank] = dp_rank
             dp_rank = self.src_rank2_dp_rank[src_rank]
-
-        self.request_id_2_src_rank[request_id] = src_rank
-        self.running_requests[dp_rank].add(request_id)
+            self.request_id_2_src_rank[request_id] = src_rank
+            self.running_requests[dp_rank].add(request_id)
 
         try:
             return await self.workers[dp_rank].generate_request.remote(payload)
@@ -1098,21 +1097,22 @@ class EnvAffinityRouter(Router):
         if not request_ids:
             return
         abort_by_dp_rank: Dict[int, List[str]] = defaultdict(list)
-        for request_id in request_ids:
-            if request_id in self.aborted_requests:
-                continue
-            dp_rank = None
-            for rank, running in enumerate(self.running_requests):
-                if request_id in running:
-                    dp_rank = rank
-                    break
-            if dp_rank is None and request_id in self.request_id_2_src_rank:
-                src_rank = self.request_id_2_src_rank[request_id]
-                dp_rank = self.src_rank2_dp_rank.get(src_rank)
-            if dp_rank is None:
-                continue
-            self.aborted_requests.add(request_id)
-            abort_by_dp_rank[dp_rank].append(request_id)
+        async with self.routing_lock:
+            for request_id in request_ids:
+                if request_id in self.aborted_requests:
+                    continue
+                dp_rank = None
+                for rank, running in enumerate(self.running_requests):
+                    if request_id in running:
+                        dp_rank = rank
+                        break
+                if dp_rank is None and request_id in self.request_id_2_src_rank:
+                    src_rank = self.request_id_2_src_rank[request_id]
+                    dp_rank = self.src_rank2_dp_rank.get(src_rank)
+                if dp_rank is None:
+                    continue
+                self.aborted_requests.add(request_id)
+                abort_by_dp_rank[dp_rank].append(request_id)
 
         if not abort_by_dp_rank:
             return
@@ -1121,7 +1121,8 @@ class EnvAffinityRouter(Router):
             try:
                 await self.workers[dp_rank].abort_requests.remote(rids)
             except BaseException:
-                self.aborted_requests.difference_update(rids)
+                async with self.routing_lock:
+                    self.aborted_requests.difference_update(rids)
                 raise
 
         results = await asyncio.gather(

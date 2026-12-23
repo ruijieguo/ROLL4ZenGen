@@ -1007,12 +1007,36 @@ def test_resume_weights_only_hf_injects_path_before_initialize_verifies_masters_
     assert seen["load_called"] is False
     assert seen["verify_called"] is True
 
+    # Fail-closed checks: unresolved checkpoint raises ValueError before strategy init.
+    monkeypatch.setattr(worker_mod, "get_latest_ckpt", lambda cfg: None)
+    for label, resume_val, auto_resume in [
+        ("none_configured", False, False),
+        ("auto_resume_empty", False, True),
+        ("resume_true_empty", True, False),
+    ]:
+        missing_cfg = SimpleNamespace(
+            resume_from_checkpoint=resume_val,
+            auto_resume=auto_resume,
+            resume_weights_only_hf=True,
+            use_critic=False,
+            checkpoint_config={},
+        )
+        seen["init_path"] = None
+        missing_worker = make_actor_worker(missing_cfg)
+        with pytest.raises(ValueError, match="resume_weights_only_hf"):
+            missing_worker.initialize(missing_cfg)
+        assert seen["init_path"] is None
+
     # Fail-closed checks.
     for label, cfg_kwargs, lora_target, extra_file in [
         ("use_critic", {"use_critic": True}, None, None),
         ("lora_target", {}, ["q_proj"], None),
         ("adapter_config", {}, None, "adapter_config.json"),
         ("adapter_layout", {}, None, "adapter_layout.json"),
+        ("nested_adapter_config", {}, None, "nested/sub/adapter_config.json"),
+        ("nested_adapter_layout", {}, None, "nested/adapter_layout.json"),
+        ("nested_adapter_safetensors", {}, None, "nested/adapter_model.safetensors"),
+        ("nested_adapter_bin", {}, None, "nested/adapter_model.bin"),
         ("no_safetensors", {}, None, "EMPTY"),
     ]:
         bad_dir = tmp_path / f"bad_{label}"
@@ -1020,7 +1044,9 @@ def test_resume_weights_only_hf_injects_path_before_initialize_verifies_masters_
         if extra_file != "EMPTY":
             (bad_dir / "model.safetensors").write_bytes(b"safetensors")
         if extra_file and extra_file != "EMPTY":
-            (bad_dir / extra_file).write_text("{}", encoding="utf-8")
+            target_file = bad_dir / extra_file
+            target_file.parent.mkdir(parents=True, exist_ok=True)
+            target_file.write_text("{}", encoding="utf-8")
         bad_cfg = SimpleNamespace(
             resume_from_checkpoint=str(bad_dir),
             auto_resume=False,
@@ -1532,3 +1558,100 @@ def test_omegaconf_to_dacite_agentic_config_accepts_all_new_r1_r4_fields(monkeyp
     assert env_mgr.num_worker_nodes == 4
     assert env_mgr.proxy_host == "127.0.0.1"
     assert env_mgr.pin_workers_to_nodes is True
+
+
+def test_per_node_rank_zero_guard_and_clear_cache_false(monkeypatch, tmp_path):
+    import ast
+
+    worker_mod = _load_base_worker_module(monkeypatch)
+    ckpt_root = tmp_path / "ckpt_root"
+    output_dir = tmp_path / "out"
+    ckpt_root.mkdir()
+    output_dir.mkdir()
+    (ckpt_root / "checkpoint-1").mkdir()
+
+    def _make_worker(global_rank: int, num_gpus_per_node: int = 4, include_rank_info: bool = True):
+        w = worker_mod.ActorWorker.__new__(worker_mod.ActorWorker)
+        w.local_rank = 0  # Every 1-GPU Ray actor has LOCAL_RANK=0.
+        w.worker_name = f"actor_train-{global_rank}"
+        w.cluster_name = "actor_train"
+        w.logger = _FakeLogger()
+        w._inflight_upload_lock = threading.Lock()
+        w._inflight_upload_steps = {}
+        w.rank_info = SimpleNamespace(rank=global_rank) if include_rank_info else None
+        w.pipeline_config = SimpleNamespace(
+            output_dir=str(output_dir),
+            num_gpus_per_node=num_gpus_per_node,
+            checkpoint_config={"output_dir": str(ckpt_root)},
+            cleanup_checkpoint_root=True,
+        )
+        w.worker_config = SimpleNamespace(
+            training_args=SimpleNamespace(save_hf_model=True),
+            strategy_args=SimpleNamespace(strategy_config={"save_only_model": True}),
+        )
+        return w
+
+    # Case 1: ROLL_NODE_LOCAL_RANK env var takes precedence even when local_rank == 0 on all actors.
+    monkeypatch.setenv("ROLL_NODE_LOCAL_RANK", "2")
+    w_non_zero = _make_worker(global_rank=0, num_gpus_per_node=4)
+    assert w_non_zero._is_node_local_rank_zero() is False
+    assert w_non_zero.mark_hf_published("checkpoint-1") is None
+    assert not (ckpt_root / "checkpoint-1" / ".rise_hf_published.json").exists()
+    assert w_non_zero.cleanup_old_checkpoints([1]) == {"deleted": [], "skipped": []}
+    assert (ckpt_root / "checkpoint-1").exists()
+
+    monkeypatch.setenv("ROLL_NODE_LOCAL_RANK", "0")
+    w_zero = _make_worker(global_rank=2, num_gpus_per_node=4)
+    assert w_zero._is_node_local_rank_zero() is True
+    assert w_zero.mark_hf_published("checkpoint-1") is not None
+    assert (ckpt_root / "checkpoint-1" / ".rise_hf_published.json").is_file()
+
+    # Case 2: No ROLL_NODE_LOCAL_RANK env var -> rank_info.rank % num_gpus_per_node == 0.
+    monkeypatch.delenv("ROLL_NODE_LOCAL_RANK", raising=False)
+    workers = [_make_worker(global_rank=r, num_gpus_per_node=4) for r in range(8)]
+    writers = [r for r, w in enumerate(workers) if w._is_node_local_rank_zero()]
+    assert writers == [0, 4]
+    (ckpt_root / "checkpoint-2").mkdir()
+    for w in workers:
+        if w.rank_info.rank in (1, 2, 3, 5, 6, 7):
+            assert w.mark_hf_published("checkpoint-2") is None
+            assert w.cleanup_old_checkpoints([1]) == {"deleted": [], "skipped": []}
+    assert not (ckpt_root / "checkpoint-2" / ".rise_hf_published.json").exists()
+    assert (ckpt_root / "checkpoint-1").exists()
+
+    assert workers[0].mark_hf_published("checkpoint-2") is not None
+    assert (ckpt_root / "checkpoint-2" / ".rise_hf_published.json").is_file()
+    assert workers[4].cleanup_old_checkpoints([1]) == {"deleted": [1], "skipped": []}
+    assert not (ckpt_root / "checkpoint-1").exists()
+
+    # Case 3: No ROLL_NODE_LOCAL_RANK and no rank_info -> fallback to local_rank == 0.
+    w_mock_0 = _make_worker(global_rank=0, include_rank_info=False)
+    w_mock_1 = _make_worker(global_rank=0, include_rank_info=False)
+    w_mock_1.local_rank = 1
+    assert w_mock_0._is_node_local_rank_zero() is True
+    assert w_mock_1._is_node_local_rank_zero() is False
+
+    # Verify @register(..., clear_cache=False) on all 3 RPCs in base_worker.py.
+    source = (ROLL_ROOT / "roll" / "pipeline" / "base_worker.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    found = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef) and node.name == "ActorWorker":
+            for item in node.body:
+                if isinstance(item, ast.FunctionDef) and item.name in {
+                    "get_inflight_upload_steps",
+                    "mark_hf_published",
+                    "cleanup_old_checkpoints",
+                }:
+                    for dec in item.decorator_list:
+                        if isinstance(dec, ast.Call) and isinstance(dec.func, ast.Name) and dec.func.id == "register":
+                            kw_map = {kw.arg: kw.value for kw in dec.keywords if kw.arg}
+                            clear_node = kw_map.get("clear_cache")
+                            found[item.name] = (
+                                isinstance(clear_node, ast.Constant) and clear_node.value is False
+                            )
+    assert found == {
+        "get_inflight_upload_steps": True,
+        "mark_hf_published": True,
+        "cleanup_old_checkpoints": True,
+    }

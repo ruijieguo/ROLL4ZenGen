@@ -561,6 +561,97 @@ def test_cluster_injects_node_rank_without_clobbering_worker_secret_path_and_exp
     }
 
 
+def test_cluster_node_rank_and_node_local_rank_strict_opt_in_only(monkeypatch):
+    env = _load_target_modules(monkeypatch)
+    monkeypatch.setattr(env.ray, "get", lambda ref: ref)
+
+    def _run_cluster(*, strict_node_placement: bool):
+        captured_options = []
+
+        class _FakeActor:
+            def __init__(self, idx):
+                self.idx = idx
+                self.get_master_addr_and_port = SimpleNamespace(
+                    remote=lambda: ("10.0.0.10", 29500)
+                )
+
+        class _FakeWorkerCls:
+            __ray_metadata__ = SimpleNamespace(modified_class=object)
+
+            @staticmethod
+            def options(**worker_options):
+                captured_options.append(worker_options)
+
+                def _remote(worker_config=None):
+                    return _FakeActor(len(captured_options) - 1)
+
+                return SimpleNamespace(remote=_remote)
+
+        rm = SimpleNamespace(
+            strict_node_placement=strict_node_placement,
+            num_nodes=2,
+            allocate_placement_group=lambda device_mapping, world_size: [
+                [{"node_rank": 0, "gpu_rank": 0, "placement_group": "pg-0", "ray_address": "127.0.0.1:6379", "node_id": "n0"}],
+                [{"node_rank": 1, "gpu_rank": 0, "placement_group": "pg-1", "ray_address": "127.0.0.1:6379", "node_id": "n1"}],
+                [{"node_rank": 0, "gpu_rank": 1, "placement_group": "pg-0", "ray_address": "127.0.0.1:6379", "node_id": "n0"}],
+                [{"node_rank": 1, "gpu_rank": 1, "placement_group": "pg-1", "ray_address": "127.0.0.1:6379", "node_id": "n1"}],
+            ],
+        )
+
+        cluster = env.cluster_mod.Cluster.__new__(env.cluster_mod.Cluster)
+        cluster.cluster_name = "actor_train"
+        cluster.worker_cls = _FakeWorkerCls
+        cluster.resource_manager = rm
+        cluster.placement_groups = None
+        cluster.worker_config = SimpleNamespace(
+            device_mapping=[0, 8, 1, 9],
+            world_size=4,
+            system_envs={},
+            max_concurrency=1,
+            resource_placement_groups=None,
+        )
+        cluster.workers = []
+        cluster.rank2placement_groups = {}
+        cluster.master_addr = None
+        cluster.master_port = None
+        cluster.world_size = 4
+        cluster._create_workers()
+        return [
+            opts["runtime_env"]["env_vars"]
+            if isinstance(opts["runtime_env"], dict)
+            else opts["runtime_env"].env_vars
+            for opts in captured_options
+        ]
+
+    strict_envs = _run_cluster(strict_node_placement=True)
+    assert [e["LOCAL_RANK"] for e in strict_envs] == ["0", "0", "0", "0"]
+    assert [e["NODE_RANK"] for e in strict_envs] == ["0", "1", "0", "1"]
+    assert [e["ROLL_NODE_LOCAL_RANK"] for e in strict_envs] == ["0", "0", "1", "1"]
+
+    legacy_envs = _run_cluster(strict_node_placement=False)
+    assert [e["LOCAL_RANK"] for e in legacy_envs] == ["0", "0", "0", "0"]
+    for e in legacy_envs:
+        assert "NODE_RANK" not in e
+        assert "ROLL_NODE_LOCAL_RANK" not in e
+
+
+def test_resource_manager_sanitizes_node_ip_keys_in_errors(monkeypatch):
+    env = _load_target_modules(monkeypatch)
+    assert env.rm_mod._sanitize_resource_key("node:10.20.30.40") == "node:<redacted>"
+    assert env.rm_mod._sanitize_resource_key("node:__internal_head__") == "node:__internal_head__"
+
+    with pytest.raises(RuntimeError) as exc_info:
+        env.rm_mod._node_pin_resource_key(
+            {
+                "NodeID": "node-no-pin",
+                "Resources": {"GPU": 8, "CPU": 64, "custom_node:10.20.30.40": 1.0},
+            }
+        )
+    message = str(exc_info.value)
+    assert "10.20.30.40" not in message
+    assert "node:<redacted>" in message
+
+
 def test_base_config_default_and_base_pipeline_passthrough(monkeypatch):
     env = _load_target_modules(monkeypatch)
     fields = {f.name: f for f in dataclasses.fields(env.base_config_mod.BaseConfig)}

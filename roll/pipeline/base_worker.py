@@ -192,9 +192,19 @@ def _validate_resume_weights_only_hf(load_dir: str, pipeline_config, worker_conf
         raise RuntimeError("resume_weights_only_hf does not support LoRA (lora_target is set)")
     if not os.path.isdir(load_dir):
         raise RuntimeError(f"resume_weights_only_hf checkpoint directory does not exist: {load_dir}")
-    for forbidden in ("adapter_config.json", "adapter_layout.json"):
-        if os.path.exists(os.path.join(load_dir, forbidden)):
-            raise RuntimeError(f"resume_weights_only_hf rejects adapter checkpoint containing {forbidden}: {load_dir}")
+    forbidden_names = {
+        "adapter_config.json",
+        "adapter_layout.json",
+        "adapter_model.safetensors",
+        "adapter_model.bin",
+    }
+    for root, dirs, files in os.walk(load_dir):
+        for name in (*files, *dirs):
+            if name in forbidden_names:
+                raise RuntimeError(
+                    f"resume_weights_only_hf rejects adapter checkpoint containing {name}: "
+                    f"{os.path.join(root, name)}"
+                )
     has_safetensors = any(
         name.endswith(".safetensors") and os.path.isfile(os.path.join(load_dir, name))
         for name in os.listdir(load_dir)
@@ -229,7 +239,12 @@ class ActorWorker(Worker):
             if ckpt_uri:
                 load_dir = download_model(ckpt_uri)
 
-        if resume_weights_only_hf and load_dir:
+        if resume_weights_only_hf:
+            if not load_dir:
+                raise ValueError(
+                    "resume_weights_only_hf=True requires a resolved checkpoint directory "
+                    "(via resume_from_checkpoint or auto_resume)"
+                )
             _validate_resume_weights_only_hf(load_dir, pipeline_config, self.worker_config)
             self.worker_config.model_args.model_name_or_path = load_dir
 
@@ -671,13 +686,23 @@ class ActorWorker(Worker):
                     inflight.pop(step, None)
         return active
 
-    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def _is_node_local_rank_zero(self) -> bool:
+        env_val = os.environ.get("ROLL_NODE_LOCAL_RANK")
+        if env_val is not None and env_val != "":
+            return int(env_val) == 0
+        rank_info = getattr(self, "rank_info", None)
+        if rank_info is not None and getattr(rank_info, "rank", None) is not None:
+            gpus_per_node = max(1, int(getattr(self.pipeline_config, "num_gpus_per_node", 1) or 1))
+            return int(rank_info.rank) % gpus_per_node == 0
+        return getattr(self, "local_rank", 0) == 0
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL, clear_cache=False)
     def get_inflight_upload_steps(self) -> List[int]:
         return sorted(self._active_inflight_upload_steps())
 
-    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL, clear_cache=False)
     def mark_hf_published(self, ckpt_id: str) -> Optional[str]:
-        if getattr(self, "local_rank", 0) != 0:
+        if not self._is_node_local_rank_zero():
             return None
         ckpt_root = (getattr(self.pipeline_config, "checkpoint_config", None) or {}).get("output_dir")
         if not ckpt_root:
@@ -693,11 +718,11 @@ class ActorWorker(Worker):
         )
         return marker_path
 
-    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL, clear_cache=False)
     def cleanup_old_checkpoints(self, steps_to_delete: List[int]) -> Dict[str, List[int]]:
         if not getattr(self.pipeline_config, "cleanup_checkpoint_root", False):
             return {"deleted": [], "skipped": list(steps_to_delete)}
-        if getattr(self, "local_rank", 0) != 0:
+        if not self._is_node_local_rank_zero():
             return {"deleted": [], "skipped": []}
         inflight = self._active_inflight_upload_steps()
         ckpt_root = (getattr(self.pipeline_config, "checkpoint_config", None) or {}).get("output_dir")

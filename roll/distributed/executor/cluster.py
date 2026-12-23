@@ -141,6 +141,9 @@ class Cluster:
         logger.debug(f"placement_groups: {placement_groups}")
         self.placement_groups = placement_groups
 
+        strict_node_placement = bool(getattr(self.resource_manager, "strict_node_placement", False))
+        node_local_rank_counters: Dict[int, int] = {}
+
         for rank, pgs in enumerate(placement_groups):
             deploy_pg = pgs[0]
             pg_zero_gpu_ranks = sorted([pg["gpu_rank"] for pg in pgs if pg["node_rank"] == deploy_pg["node_rank"]])
@@ -170,8 +173,12 @@ class Cluster:
             if "ROLL_LOG_DIR" in os.environ:
                 env_vars["ROLL_LOG_DIR"] = os.environ["ROLL_LOG_DIR"]
             env_vars.update(self.worker_config.system_envs)
-            if getattr(self.resource_manager, "strict_node_placement", False) or self.resource_manager.num_nodes > 1:
-                env_vars["NODE_RANK"] = str(deploy_pg["node_rank"])
+            if strict_node_placement:
+                node_rank = int(deploy_pg["node_rank"])
+                node_local_rank = node_local_rank_counters.get(node_rank, 0)
+                node_local_rank_counters[node_rank] = node_local_rank + 1
+                env_vars["NODE_RANK"] = str(node_rank)
+                env_vars["ROLL_NODE_LOCAL_RANK"] = str(node_local_rank)
 
             runtime_env = RuntimeEnv(env_vars=env_vars)
             self.worker_config.resource_placement_groups = pgs

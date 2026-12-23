@@ -70,6 +70,7 @@ class EnvironmentWorker(Worker):
         self.processor: Optional[ProcessorMixin] = None
         self.env_configs: Dict[int, Dict] = worker_config.env_configs[self.rank]
         self.thread_lock = threading.Lock()
+        self._lifecycle_lock = threading.Lock()
         self.output_queue = None
         self.mode = "train"
         self.proxy_server: Optional[ProxyServer] = None
@@ -153,7 +154,7 @@ class EnvironmentWorker(Worker):
                 "extra_data_provider": extra_data_provider,
             }
             if _accepts_executor_pool(env_manager_cls):
-                with self.thread_lock:
+                with self._lifecycle_lock:
                     if self._proxy_executor is None:
                         self._proxy_executor = ThreadPoolExecutor(
                             max_workers=max(len(self.env_configs), 8)
@@ -189,7 +190,7 @@ class EnvironmentWorker(Worker):
         os.environ["WORKER_NAME"] = f"EnvironmentWorker_{self.rank}"
         
         loop = asyncio.get_event_loop()
-        with self.thread_lock:
+        with self._lifecycle_lock:
             self._rollout_loop_started = True
             self._rollout_loop_finished = False
         pool = ThreadPoolExecutor(max_workers=max(len(self.env_managers), 1))
@@ -213,7 +214,7 @@ class EnvironmentWorker(Worker):
             await asyncio.gather(*tasks)
         finally:
             pool.shutdown()
-            with self.thread_lock:
+            with self._lifecycle_lock:
                 self._rollout_loop_finished = True
                 proxy_executor = self._proxy_executor
                 self._proxy_executor = None
@@ -236,7 +237,7 @@ class EnvironmentWorker(Worker):
             self.logger.info("Proxy server stopped")
 
         # Fallback cleanup only when run_rollout_loop never started or already exited.
-        with self.thread_lock:
+        with self._lifecycle_lock:
             proxy_executor = None
             if not self._rollout_loop_started or self._rollout_loop_finished:
                 proxy_executor = self._proxy_executor

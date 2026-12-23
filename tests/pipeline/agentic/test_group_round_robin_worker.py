@@ -320,6 +320,7 @@ def _make_worker(env, *, env_configs: dict, proxy_host: str = "0.0.0.0", rank: i
     worker.processor = None
     worker.env_configs = env_configs
     worker.thread_lock = threading.Lock()
+    worker._lifecycle_lock = threading.Lock()
     worker.output_queue = None
     worker.mode = "train"
     worker.proxy_server = None
@@ -741,3 +742,49 @@ def test_stop_does_not_deadlock_active_run_rollout_loop(monkeypatch):
         assert worker._proxy_executor is None
 
     asyncio.run(_scenario())
+
+
+def test_lifecycle_lock_decoupled_from_thread_lock_and_single_shutdown(monkeypatch):
+    env = _load_target_modules(monkeypatch)
+    entered = threading.Event()
+    release = threading.Event()
+    shutdown_count = {"count": 0}
+
+    class _CountingExecutor(ThreadPoolExecutor):
+        def shutdown(self, wait=True, *, cancel_futures=False):
+            shutdown_count["count"] += 1
+            super().shutdown(wait=wait, cancel_futures=cancel_futures)
+
+    class _BlockingEnvManager:
+        def run_rollout_loop(self, data_proto):
+            entered.set()
+            assert release.wait(timeout=5.0)
+
+        def stop(self):
+            pass
+
+    worker = _make_worker(env, env_configs={0: {"env_manager_cls": "fake.Blocking"}})
+    assert worker._lifecycle_lock is not worker.thread_lock
+    worker.env_managers = {0: _BlockingEnvManager()}
+    proxy_executor = _CountingExecutor(max_workers=2)
+    worker._proxy_executor = proxy_executor
+
+    # Hold worker.thread_lock on another thread: run_rollout_loop and stop must still progress.
+    with worker.thread_lock:
+        async def _scenario():
+            rollout_task = asyncio.create_task(worker.run_rollout_loop(seed=1))
+            deadline = asyncio.get_running_loop().time() + 2.0
+            while not entered.is_set():
+                assert asyncio.get_running_loop().time() < deadline
+                await asyncio.sleep(0.01)
+
+            await asyncio.wait_for(worker.stop(), timeout=1.0)
+            assert shutdown_count["count"] == 0
+
+            release.set()
+            await asyncio.wait_for(rollout_task, timeout=2.0)
+            assert shutdown_count["count"] == 1
+            await asyncio.wait_for(worker.stop(), timeout=1.0)
+            assert shutdown_count["count"] == 1
+
+        asyncio.run(_scenario())
