@@ -1,0 +1,160 @@
+# Fixed-rollout replay template for the NV 4-node (3 train + 1 infer) r34 stack.
+# Use the same converted mock directory as the Ascend replay run (or regenerate it
+# with scripts/qwen38/convert_rollout_dump_to_mock.py under the NV ROLL tree).
+# max_steps=2 / save_steps=1 writes checkpoint-1 with optimizer state.
+seed: 42
+logging_dir: ${output_dir}/logs
+system_envs:
+  TORCH_COMPILE_DISABLE: '0'
+  NVTE_TORCH_COMPILE: '0'
+  TOKENIZERS_PARALLELISM: 'false'
+  CUDA_DEVICE_MAX_CONNECTIONS: '1'
+  PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+  OMP_NUM_THREADS: '2'
+  NVIDIA_TF32_OVERRIDE: '0'
+num_gpus_per_node: 8
+rpc_timeout: 14400
+pretrain: /fs2/tianfeng/outputs/zg2-t13-c39-r30-full-grpo-balanced1800-5epoch-r33/checkpoints/20261211-015914/checkpoint-144
+exp_name: zg2-t13-c39-r33-step144-full-grpo-boundary7837-r34-replay
+output_dir: ${oc.env:ROLL_RL_OUTPUT_DIR,/fs2/tianfeng/outputs/zg2-t13-c39-r33-step144-full-grpo-boundary7837-r34-replay}
+checkpoint_config:
+  type: file_system
+  output_dir: ${output_dir}/checkpoints
+  async_upload: false
+  use_hard_links: true
+track_with: stdout
+rollout_mock:
+  enable: true
+  mode: mock
+  dump_dir: /fs2/zhaozhuoran25s/rl_probe030/nv_r34_aligned_mock
+max_steps: 2
+save_steps: 1
+eval_steps: 0
+logging_steps: 1
+resume_from_checkpoint: false
+rollout_batch_size: 48
+prompt_length: 1536
+response_length: 4096
+num_return_sequences_in_group: 2
+ppo_epochs: 1
+adv_estimator: grpo
+global_template: qwen3
+enable_reference: false
+enable_old_logprobs_recompute: true
+whiten_advantages: true
+max_len_mask: true
+difficulty_mask: false
+add_token_level_kl: false
+actor_train:
+  model_args:
+    model_config_kwargs:
+      bounded_rl_token_statistics: true
+      rl_token_statistics_temperature: 1.0
+      vocab_loss_chunk_size: 256
+    dtype: bf16
+    attn_implementation: sdpa
+    model_name_or_path: /fs2/tianfeng/outputs/zg2-t13-c39-r30-full-grpo-balanced1800-5epoch-r33/checkpoints/20261211-015914/checkpoint-144
+    external_asset_path: /fs2/tianfeng/models/Qwen3.8-Flash-Next
+  training_args:
+    num_train_epochs: 1
+    per_device_train_batch_size: 1
+    gradient_accumulation_steps: 32
+    learning_rate: 2.0e-07
+    lr_scheduler_type: cosine
+    warmup_steps: 5
+    weight_decay: 0.0
+    save_only_model: false
+    save_hf_model: false
+  data_args:
+    file_name:
+      - /fs2/tianfeng/datasets/r30-boundary-partial-qwen4-pass5-7837-r34/grpo.roll.jsonl
+    template: qwen3
+    messages: messages
+    preprocessing_num_workers: 1
+    domain_interleave_probs:
+      boxed_choice_curriculum25k: 1.0
+    enable_thinking: true
+  strategy_args:
+    strategy_name: megatron_train
+    strategy_config:
+      tensor_model_parallel_size: 8
+      pipeline_model_parallel_size: 1
+      context_parallel_size: 1
+      expert_model_parallel_size: 8
+      expert_tensor_parallel_size: 1
+      sequence_parallel: true
+      moe_grouped_gemm: true
+      moe_token_dispatcher_type: alltoall
+      use_distributed_optimizer: true
+      accumulate_allreduce_grads_in_fp32: false
+      optimizer_cpu_offload: true
+      optimizer_offload_fraction: 1.0
+      use_precision_aware_optimizer: true
+      overlap_cpu_optimizer_d2h_h2d: true
+      bounded_cpu_grad_staging: true
+      bf16: true
+      save_only_model: false
+      ckpt_format: torch_dist
+      lr_scheduler_kwargs:
+        lr_decay_steps: 164
+      additional_configs:
+        perform_initialization: false
+        gradient_accumulation_fusion: false
+        recompute_granularity: full
+        recompute_method: uniform
+        recompute_num_layers: 1
+        checkpoint_cpu_offload: true
+        vocab_loss_chunk_size: 256
+        qsa_indexer_kl_coef: 0.01
+      offload_model_from_cpu_master: true
+      overlap_param_gather: false
+      overlap_grad_reduce: false
+      save_hf_model: false
+  use_sequence_packing: false
+  device_mapping: list(range(0,24))
+  infer_batch_size: 1
+actor_infer:
+  model_args:
+    dtype: bf16
+    attn_implementation: sdpa
+    model_name_or_path: /fs2/tianfeng/models/zg2-t13-c39-r33-step144-with-qwen38-vision
+  data_args:
+    template: qwen3
+    enable_thinking: true
+  generating_args:
+    max_new_tokens: ${response_length}
+    temperature: 1.0
+    top_p: 0.95
+    top_k: -1
+    num_return_sequences: ${num_return_sequences_in_group}
+  strategy_args:
+    strategy_name: vllm
+    strategy_config:
+      tensor_parallel_size: 8
+      enable_expert_parallel: true
+      gpu_memory_utilization: 0.75
+      max_model_len: 5632
+      max_num_batched_tokens: 8192
+      max_num_seqs: 48
+      enforce_eager: true
+      enable_prefix_caching: false
+      attention_config: null
+      sleep_level: 2
+      additional_config:
+        gdn_prefill_backend: triton
+  device_mapping: list(range(24,32))
+  infer_batch_size: 1
+rewards:
+  boxed_choice_curriculum25k:
+    worker_cls: scripts.qwen38.tomeval_reward_worker.ToMEvalChoiceRewardWorker
+    model_args:
+      model_name_or_path: /fs2/tianfeng/outputs/zg2-t13-c39-r30-full-grpo-balanced1800-5epoch-r33/checkpoints/20261211-015914/checkpoint-144
+    data_args:
+      template: native_nonthinking
+    tag_included:
+      - boxed_choice_curriculum25k
+    world_size: 1
+    infer_batch_size: 1
+    reward_type: strict
+async_generation_ratio: 0
+model_update_buffer_size_mb: 64
