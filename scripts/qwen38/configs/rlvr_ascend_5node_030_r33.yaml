@@ -1,0 +1,152 @@
+# Five-node GRPO/RLVR on Ascend 910B — A100-comparable r33 workload on vLLM 0.30.
+# 4 training nodes (32 ranks, TP4/EP8/ETP4) + 1 vLLM 0.30 inference node (TP8).
+# Shape comes from the A100 full-param GRPO run (r33): prompt 1536, response 4096,
+# max_model_len 5632, rollout_batch_size 64 x 2 = 128 samples/step.
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+seed: 42
+logging_dir: ${output_dir}/logs
+system_envs:
+  TOKENIZERS_PARALLELISM: 'false'
+  OMP_NUM_THREADS: '1'
+  RAY_worker_register_timeout_seconds: '300'
+num_gpus_per_node: 8
+rpc_timeout: 28800
+pretrain: ${oc.env:MODEL_PATH}
+exp_name: qwen38-rlvr-ascend-5node-030-r33
+output_dir: ${oc.env:ROLL_RL_OUTPUT_DIR,output/qwen38-rlvr-ascend-5node-030-r33}
+checkpoint_config:
+  type: file_system
+  output_dir: ${output_dir}/checkpoints
+  async_upload: false
+track_with: stdout
+max_steps: 1
+save_steps: 0
+eval_steps: 0
+logging_steps: 1
+resume_from_checkpoint: false
+rollout_batch_size: 64
+prompt_length: 1536
+response_length: 4096
+num_return_sequences_in_group: 2
+ppo_epochs: 1
+adv_estimator: grpo
+global_template: native
+enable_reference: false
+use_kl_loss: false
+init_kl_coef: 0.0
+enable_old_logprobs_recompute: true
+whiten_advantages: true
+max_len_mask: true
+difficulty_mask: false
+add_token_level_kl: false
+actor_train:
+  model_args:
+    model_config_kwargs:
+      bounded_rl_token_statistics: true
+      rl_token_statistics_temperature: 1.0
+      vocab_loss_chunk_size: 256
+    dtype: bf16
+    attn_implementation: sdpa
+  training_args:
+    num_train_epochs: 1
+    per_device_train_batch_size: 2
+    gradient_accumulation_steps: 8
+    learning_rate: 1.0e-06
+    lr_scheduler_type: constant
+    warmup_steps: 0
+    weight_decay: 0.0
+  data_args:
+    file_name:
+      - ${oc.env:ROLL_RL_DATA}
+    template: native
+    messages: messages
+    preprocessing_num_workers: 1
+    domain_interleave_probs:
+      boxed_choice_curriculum25k: 1.0
+  strategy_args:
+    strategy_name: megatron_train
+    strategy_config:
+      tensor_model_parallel_size: 4
+      pipeline_model_parallel_size: 1
+      context_parallel_size: 1
+      expert_model_parallel_size: 8
+      expert_tensor_parallel_size: 4
+      sequence_parallel: true
+      moe_grouped_gemm: true
+      moe_token_dispatcher_type: alltoall
+      use_distributed_optimizer: true
+      accumulate_allreduce_grads_in_fp32: false
+      optimizer_cpu_offload: true
+      optimizer_offload_fraction: 1.0
+      use_precision_aware_optimizer: true
+      overlap_cpu_optimizer_d2h_h2d: true
+      bounded_cpu_grad_staging: true
+      bf16: true
+      save_only_model: true
+      ckpt_format: torch_dist
+      additional_configs:
+        perform_initialization: false
+        gradient_accumulation_fusion: false
+        recompute_granularity: full
+        recompute_method: uniform
+        recompute_num_layers: 1
+        checkpoint_cpu_offload: true
+        vocab_loss_chunk_size: 256
+        moe_permute_fusion: false
+      offload_model_from_cpu_master: true
+      overlap_param_gather: false
+      overlap_grad_reduce: false
+  use_sequence_packing: false
+  device_mapping: list(range(0,32))
+  infer_batch_size: 2
+actor_infer:
+  model_args:
+    dtype: bf16
+    attn_implementation: sdpa
+  data_args:
+    template: native
+  generating_args:
+    max_new_tokens: ${response_length}
+    temperature: 1.0
+    top_p: 0.95
+    top_k: -1
+    num_return_sequences: ${num_return_sequences_in_group}
+  strategy_args:
+    strategy_name: vllm
+    strategy_config:
+      tensor_parallel_size: 8
+      enable_expert_parallel: true
+      gpu_memory_utilization: 0.85
+      kv_cache_memory_bytes: 3221225472
+      max_model_len: 5632
+      max_num_batched_tokens: 512
+      max_num_seqs: 24
+      block_size: 128
+      enforce_eager: false
+      enable_prefix_caching: false
+      attention_config: null
+      sleep_level: 2
+      language_model_only: true
+      compilation_config:
+        mode: 0
+        cudagraph_mode: FULL_DECODE_ONLY
+      additional_config:
+        gdn_prefill_backend: triton
+  device_mapping: list(range(32,40))
+  infer_batch_size: 1
+rewards:
+  boxed_choice_curriculum25k:
+    worker_cls: roll.pipeline.rlvr.rewards.multiple_choice_boxed_rule_reward_worker.MultipleChoiceBoxedRuleRewardWorker
+    model_args:
+      model_name_or_path: ${pretrain}
+    data_args:
+      template: native
+    tag_included:
+      - boxed_choice_curriculum25k
+    world_size: 1
+    infer_batch_size: 1
+async_generation_ratio: 0
+model_update_buffer_size_mb: 512
