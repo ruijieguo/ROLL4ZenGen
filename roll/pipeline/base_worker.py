@@ -213,6 +213,59 @@ def _validate_resume_weights_only_hf(load_dir: str, pipeline_config, worker_conf
         raise RuntimeError(f"resume_weights_only_hf found no .safetensors files in {load_dir}")
 
 
+def _is_reference_worker_config(worker_config, pipeline_config) -> bool:
+    if worker_config is None:
+        return False
+
+    actor_train_cfg = getattr(pipeline_config, "actor_train", None)
+    student_train_cfg = getattr(pipeline_config, "student_train", None)
+    worker_name = getattr(worker_config, "name", None)
+    if (
+        worker_config is actor_train_cfg
+        or worker_config is student_train_cfg
+        or worker_name in ("actor_train", "student_train")
+    ):
+        return False
+
+    ref_names = {"reference"}
+    ref_cfg = getattr(pipeline_config, "reference", None)
+    if ref_cfg is not None and ref_cfg is not actor_train_cfg and ref_cfg is not student_train_cfg:
+        if worker_config is ref_cfg:
+            return True
+        ref_cfg_name = getattr(ref_cfg, "name", None)
+        if isinstance(ref_cfg_name, str) and ref_cfg_name:
+            ref_names.add(ref_cfg_name)
+
+    for attr in ("_reference_configs", "reference_configs"):
+        ref_cfgs = getattr(pipeline_config, attr, None)
+        if isinstance(ref_cfgs, dict):
+            items = ref_cfgs.items()
+        elif isinstance(ref_cfgs, (list, tuple, set)):
+            items = ((None, rc) for rc in ref_cfgs)
+        else:
+            continue
+        for key, rc in items:
+            if rc is None or rc is actor_train_cfg or rc is student_train_cfg:
+                continue
+            if worker_config is rc:
+                return True
+            if isinstance(key, str) and key:
+                ref_names.add(key)
+            rc_name = getattr(rc, "name", None)
+            if isinstance(rc_name, str) and rc_name:
+                ref_names.add(rc_name)
+
+    if isinstance(worker_name, str) and worker_name and worker_name in ref_names:
+        return True
+
+    strategy_args = getattr(worker_config, "strategy_args", None)
+    strategy_name = getattr(strategy_args, "strategy_name", None)
+    if isinstance(strategy_name, str) and strategy_name.endswith("_infer"):
+        return True
+
+    return False
+
+
 class ActorWorker(Worker):
     # LoRA adapter whose weights are broadcast to the rollout side on model_update.
     rollout_adapter_name: str = "default"
@@ -229,17 +282,21 @@ class ActorWorker(Worker):
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def initialize(self, pipeline_config):
         resume_weights_only_hf = bool(getattr(pipeline_config, "resume_weights_only_hf", False))
+        resume_from_checkpoint = getattr(pipeline_config, "resume_from_checkpoint", False)
+        auto_resume = getattr(pipeline_config, "auto_resume", False)
+        resume_requested = bool(resume_from_checkpoint or auto_resume)
+        is_reference_worker = _is_reference_worker_config(self.worker_config, pipeline_config)
         load_dir = None
-        if pipeline_config.resume_from_checkpoint or pipeline_config.auto_resume:
+        if not is_reference_worker and resume_requested:
             ckpt_uri = None
-            if pipeline_config.auto_resume or pipeline_config.resume_from_checkpoint is True:
+            if auto_resume or resume_from_checkpoint is True:
                 ckpt_uri = get_latest_ckpt(pipeline_config.checkpoint_config)
-            if ckpt_uri is None and isinstance(pipeline_config.resume_from_checkpoint, str):
-                ckpt_uri = pipeline_config.resume_from_checkpoint
+            if ckpt_uri is None and isinstance(resume_from_checkpoint, str):
+                ckpt_uri = resume_from_checkpoint
             if ckpt_uri:
                 load_dir = download_model(ckpt_uri)
 
-        if resume_weights_only_hf:
+        if resume_weights_only_hf and not is_reference_worker:
             if not load_dir:
                 raise ValueError(
                     "resume_weights_only_hf=True requires a resolved checkpoint directory "
@@ -249,6 +306,12 @@ class ActorWorker(Worker):
             self.worker_config.model_args.model_name_or_path = load_dir
 
         super().initialize(pipeline_config)
+
+        if is_reference_worker and (resume_requested or resume_weights_only_hf):
+            self.logger.info(
+                f"{self.worker_name} keeps frozen base weights from "
+                f"{self.worker_config.model_args.model_name_or_path} (ignoring checkpoint resume)"
+            )
 
         self.strategy = create_strategy(worker=self)
 
@@ -263,7 +326,7 @@ class ActorWorker(Worker):
             self.strategy.initialize(model_provider=default_actor_model_provider)
 
         self.tokenizer = self.strategy.tokenizer
-        if load_dir:
+        if load_dir and not is_reference_worker:
             if resume_weights_only_hf:
                 self.strategy.verify_full_weights_match_masters()
                 self.logger.info(

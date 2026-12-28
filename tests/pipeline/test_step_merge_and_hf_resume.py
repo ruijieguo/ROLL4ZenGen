@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import copy
 import dataclasses
 import importlib
 import importlib.util
@@ -1662,3 +1663,483 @@ def test_per_node_rank_zero_guard_and_clear_cache_false(monkeypatch, tmp_path):
         "mark_hf_published": True,
         "cleanup_old_checkpoints": True,
     }
+
+
+def test_actor_worker_initialize_reference_skips_weights_only_hf_and_master_check(monkeypatch, tmp_path):
+    worker_mod = _load_base_worker_module(monkeypatch)
+
+    ckpt_dir = tmp_path / "hf_ckpt"
+    ckpt_dir.mkdir()
+    (ckpt_dir / "model.safetensors").write_bytes(b"safetensors")
+
+    ckpt_downloads: list[str] = []
+    base_downloads: list[str] = []
+    validate_calls: list[tuple[str, Any, Any]] = []
+    orig_validate = worker_mod._validate_resume_weights_only_hf
+
+    def _spy_worker_download(path, *args, **kwargs):
+        ckpt_downloads.append(path)
+        return path
+
+    def _spy_base_download(path, *args, **kwargs):
+        base_downloads.append(path)
+        return path
+
+    def _spy_validate(load_dir, pipeline_config, worker_config):
+        validate_calls.append((load_dir, pipeline_config, worker_config))
+        return orig_validate(load_dir, pipeline_config, worker_config)
+
+    monkeypatch.setattr(worker_mod, "download_model", _spy_worker_download)
+    monkeypatch.setattr(sys.modules["roll.utils.checkpoint_manager"], "download_model", _spy_base_download)
+    monkeypatch.setattr(worker_mod, "_validate_resume_weights_only_hf", _spy_validate)
+
+    seen: dict[str, Any] = {}
+
+    class FakeStrategy:
+        tokenizer = object()
+
+        def __init__(self, worker):
+            self.worker = worker
+
+        def initialize(self, model_provider):
+            seen["init_path"] = self.worker.worker_config.model_args.model_name_or_path
+
+        def load_checkpoint(self, load_dir, tag="checkpoint"):
+            seen["load_called"] = True
+
+        def verify_full_weights_match_masters(self):
+            seen["verify_called"] = True
+            return 1
+
+        def offload_states(self):
+            seen["offload_called"] = True
+
+    monkeypatch.setattr(worker_mod, "create_strategy", lambda worker: FakeStrategy(worker))
+
+    def _make_worker(worker_cfg, worker_name: str, cluster_name: str):
+        w = worker_mod.ActorWorker.__new__(worker_mod.ActorWorker)
+        w.worker_config = worker_cfg
+        w.worker_name = worker_name
+        w.cluster_name = cluster_name
+        w.local_rank = 0
+        logger = _FakeLogger()
+        _attach_fake_logger(w, logger)
+        w._inflight_upload_lock = threading.Lock()
+        w._inflight_upload_steps = {}
+        w._logprobs_cache = {}
+        w.pipeline_config = None
+        w.strategy = None
+        return w, logger
+
+    def _reset_spies():
+        ckpt_downloads.clear()
+        base_downloads.clear()
+        validate_calls.clear()
+        seen.clear()
+        seen.update({"init_path": None, "load_called": False, "verify_called": False, "offload_called": False})
+
+    actor_cfg = SimpleNamespace(
+        name="actor_train",
+        model_args=SimpleNamespace(model_name_or_path="/orig/pretrain", model_type=None, lora_target=None),
+        strategy_args=SimpleNamespace(strategy_name="megatron_train"),
+    )
+    ref_cfg = SimpleNamespace(
+        name="reference",
+        model_args=SimpleNamespace(model_name_or_path="/orig/pretrain", model_type=None, lora_target=None),
+        strategy_args=SimpleNamespace(strategy_name="megatron_infer"),
+    )
+    pipe_cfg = SimpleNamespace(
+        resume_from_checkpoint=str(ckpt_dir),
+        auto_resume=False,
+        resume_weights_only_hf=True,
+        use_critic=False,
+        checkpoint_config={},
+        actor_train=actor_cfg,
+        reference=ref_cfg,
+    )
+
+    # 1. actor_train overwrites model_name_or_path = load_dir and calls verify_full_weights_match_masters().
+    _reset_spies()
+    actor_worker, _ = _make_worker(actor_cfg, "actor_train-0", "actor_train")
+    actor_worker.initialize(pipe_cfg)
+    assert seen["init_path"] == str(ckpt_dir)
+    assert actor_worker.worker_config.model_args.model_name_or_path == str(ckpt_dir)
+    assert seen["verify_called"] is True
+    assert seen["load_called"] is False
+    assert seen["offload_called"] is True
+    assert len(validate_calls) == 1
+    assert ckpt_downloads == [str(ckpt_dir)]
+
+    # 2. reference keeps original pretrain path, skips validation/download/master check, emits frozen log.
+    _reset_spies()
+    ref_worker, ref_logger = _make_worker(ref_cfg, "reference-0", "reference")
+    ref_worker.initialize(pipe_cfg)
+    assert ref_worker.pipeline_config is pipe_cfg
+    assert seen["init_path"] == "/orig/pretrain"
+    assert ref_worker.worker_config.model_args.model_name_or_path == "/orig/pretrain"
+    assert validate_calls == []
+    assert ckpt_downloads == []
+    assert base_downloads == ["/orig/pretrain"]
+    assert seen["verify_called"] is False
+    assert seen["load_called"] is False
+    assert seen["offload_called"] is True
+    assert any(
+        msg == "reference-0 keeps frozen base weights from /orig/pretrain (ignoring checkpoint resume)"
+        for _, msg in ref_logger.messages
+    )
+
+    # 3. Multi-teacher via _reference_configs (including deserialized copy with distinct identity).
+    math_teacher = SimpleNamespace(
+        name="teacher-math",
+        model_args=SimpleNamespace(model_name_or_path="/orig/teacher-math", model_type=None, lora_target=None),
+        strategy_args=SimpleNamespace(strategy_name="megatron_train"),
+    )
+    pipe_multi_priv = SimpleNamespace(
+        resume_from_checkpoint=str(ckpt_dir),
+        auto_resume=False,
+        resume_weights_only_hf=True,
+        use_critic=False,
+        checkpoint_config={},
+        actor_train=copy.deepcopy(actor_cfg),
+        _reference_configs={"math": math_teacher},
+    )
+    for wc_variant in (math_teacher, copy.deepcopy(math_teacher)):
+        _reset_spies()
+        w, log = _make_worker(wc_variant, "teacher-math-0", "teacher-math")
+        w.initialize(pipe_multi_priv)
+        assert w.pipeline_config is pipe_multi_priv
+        assert seen["init_path"] == "/orig/teacher-math"
+        assert w.worker_config.model_args.model_name_or_path == "/orig/teacher-math"
+        assert validate_calls == []
+        assert ckpt_downloads == []
+        assert seen["verify_called"] is False
+        assert seen["load_called"] is False
+        assert any(
+            msg == "teacher-math-0 keeps frozen base weights from /orig/teacher-math (ignoring checkpoint resume)"
+            for _, msg in log.messages
+        )
+
+    # 4. Multi-teacher via public reference_configs (no _reference_configs attr).
+    code_teacher = SimpleNamespace(
+        name="teacher-code",
+        model_args=SimpleNamespace(model_name_or_path="/orig/teacher-code", model_type=None, lora_target=None),
+        strategy_args=SimpleNamespace(strategy_name="megatron_train"),
+    )
+    pipe_multi_pub = SimpleNamespace(
+        resume_from_checkpoint=str(ckpt_dir),
+        auto_resume=False,
+        resume_weights_only_hf=True,
+        use_critic=False,
+        checkpoint_config={},
+        actor_train=copy.deepcopy(actor_cfg),
+        reference_configs={"code": code_teacher},
+    )
+    for wc_variant in (code_teacher, copy.deepcopy(code_teacher)):
+        _reset_spies()
+        w, log = _make_worker(wc_variant, "teacher-code-0", "teacher-code")
+        w.initialize(pipe_multi_pub)
+        assert seen["init_path"] == "/orig/teacher-code"
+        assert validate_calls == []
+        assert ckpt_downloads == []
+        assert seen["verify_called"] is False
+        assert seen["load_called"] is False
+        assert any(
+            msg == "teacher-code-0 keeps frozen base weights from /orig/teacher-code (ignoring checkpoint resume)"
+            for _, msg in log.messages
+        )
+
+    # 5. OPD single-teacher renamed name="teacher" (both direct and deserialized copy).
+    opd_teacher = SimpleNamespace(
+        name="teacher",
+        model_args=SimpleNamespace(model_name_or_path="/orig/opd-teacher", model_type=None, lora_target=None),
+        strategy_args=SimpleNamespace(strategy_name="fsdp2_infer"),
+    )
+    pipe_opd = SimpleNamespace(
+        resume_from_checkpoint=str(ckpt_dir),
+        auto_resume=False,
+        resume_weights_only_hf=True,
+        use_critic=False,
+        checkpoint_config={},
+        actor_train=copy.deepcopy(actor_cfg),
+        reference=opd_teacher,
+        _reference_configs={"default": opd_teacher},
+    )
+    for wc_variant in (opd_teacher, copy.deepcopy(opd_teacher)):
+        _reset_spies()
+        w, log = _make_worker(wc_variant, "teacher-0", "teacher")
+        w.initialize(pipe_opd)
+        assert seen["init_path"] == "/orig/opd-teacher"
+        assert validate_calls == []
+        assert ckpt_downloads == []
+        assert seen["verify_called"] is False
+        assert seen["load_called"] is False
+        assert any(
+            msg == "teacher-0 keeps frozen base weights from /orig/opd-teacher (ignoring checkpoint resume)"
+            for _, msg in log.messages
+        )
+
+
+def test_actor_worker_initialize_reference_skips_exact_resume_and_load_checkpoint(monkeypatch):
+    worker_mod = _load_base_worker_module(monkeypatch)
+
+    ckpt_downloads: list[str] = []
+    latest_ckpt_calls: list[Any] = []
+    seen: dict[str, Any] = {}
+
+    def _spy_worker_download(path, *args, **kwargs):
+        ckpt_downloads.append(path)
+        return path
+
+    def _spy_get_latest_ckpt(cfg):
+        latest_ckpt_calls.append(cfg)
+        return "/ckpt/latest"
+
+    class FakeStrategy:
+        tokenizer = object()
+
+        def __init__(self, worker):
+            self.worker = worker
+
+        def initialize(self, model_provider):
+            seen["init_path"] = self.worker.worker_config.model_args.model_name_or_path
+
+        def load_checkpoint(self, load_dir, tag="checkpoint"):
+            seen["load_called"] = True
+            seen["load_args"] = (load_dir, tag)
+
+        def verify_full_weights_match_masters(self):
+            seen["verify_called"] = True
+
+        def offload_states(self):
+            seen["offload_called"] = True
+
+    monkeypatch.setattr(worker_mod, "download_model", _spy_worker_download)
+    monkeypatch.setattr(worker_mod, "get_latest_ckpt", _spy_get_latest_ckpt)
+    monkeypatch.setattr(worker_mod, "create_strategy", lambda worker: FakeStrategy(worker))
+
+    def _make_worker(worker_cfg, worker_name: str, cluster_name: str):
+        w = worker_mod.ActorWorker.__new__(worker_mod.ActorWorker)
+        w.worker_config = worker_cfg
+        w.worker_name = worker_name
+        w.cluster_name = cluster_name
+        w.local_rank = 0
+        logger = _FakeLogger()
+        _attach_fake_logger(w, logger)
+        w._inflight_upload_lock = threading.Lock()
+        w._inflight_upload_steps = {}
+        w._logprobs_cache = {}
+        w.pipeline_config = None
+        w.strategy = None
+        return w, logger
+
+    actor_cfg = SimpleNamespace(
+        name="actor_train",
+        model_args=SimpleNamespace(model_name_or_path="/orig/base", model_type=None, lora_target=None),
+        strategy_args=SimpleNamespace(strategy_name="megatron_train"),
+    )
+    ref_cfg = SimpleNamespace(
+        name="reference",
+        model_args=SimpleNamespace(model_name_or_path="/orig/base", model_type=None, lora_target=None),
+        strategy_args=SimpleNamespace(strategy_name="megatron_infer"),
+    )
+    pipe_cfg = SimpleNamespace(
+        resume_from_checkpoint="/ckpt",
+        auto_resume=False,
+        resume_weights_only_hf=False,
+        use_critic=False,
+        checkpoint_config={},
+        actor_train=actor_cfg,
+        reference=ref_cfg,
+    )
+
+    # Reference worker skips download_model("/ckpt") and never calls load_checkpoint.
+    seen.update({"init_path": None, "load_called": False, "verify_called": False, "offload_called": False})
+    ref_worker, ref_logger = _make_worker(ref_cfg, "reference-0", "reference")
+    ref_worker.initialize(pipe_cfg)
+    assert ref_worker.pipeline_config is pipe_cfg
+    assert seen["init_path"] == "/orig/base"
+    assert ckpt_downloads == []
+    assert latest_ckpt_calls == []
+    assert seen["load_called"] is False
+    assert seen["verify_called"] is False
+    assert seen["offload_called"] is True
+    assert any(
+        msg == "reference-0 keeps frozen base weights from /orig/base (ignoring checkpoint resume)"
+        for _, msg in ref_logger.messages
+    )
+
+    # Also with auto_resume=True, reference skips get_latest_ckpt / download_model / load_checkpoint.
+    pipe_auto = SimpleNamespace(
+        resume_from_checkpoint=False,
+        auto_resume=True,
+        resume_weights_only_hf=False,
+        use_critic=False,
+        checkpoint_config={"output_dir": "/ckpt"},
+        actor_train=actor_cfg,
+        reference=ref_cfg,
+    )
+    seen.update({"init_path": None, "load_called": False, "verify_called": False, "offload_called": False})
+    ref_worker_auto, _ = _make_worker(copy.deepcopy(ref_cfg), "reference-0", "reference")
+    ref_worker_auto.initialize(pipe_auto)
+    assert ckpt_downloads == []
+    assert latest_ckpt_calls == []
+    assert seen["load_called"] is False
+
+    # Sanity contrast: actor_train in exact resume mode still downloads "/ckpt" and calls load_checkpoint.
+    seen.update({"init_path": None, "load_called": False, "verify_called": False, "offload_called": False})
+    actor_worker, _ = _make_worker(actor_cfg, "actor_train-0", "actor_train")
+    actor_worker.initialize(pipe_cfg)
+    assert ckpt_downloads == ["/ckpt"]
+    assert seen["load_called"] is True
+    assert seen["load_args"] == ("/ckpt", "checkpoint")
+
+
+def test_is_reference_worker_config_protects_serialized_student_train_and_nameless_namespace(monkeypatch):
+    worker_mod = _load_base_worker_module(monkeypatch)
+    bp_mod = _load_base_pipeline_module(monkeypatch)
+
+    for helper in (worker_mod._is_reference_worker_config, bp_mod._is_reference_worker_config):
+        student_train_cfg = SimpleNamespace(
+            name="student_train",
+            model_args=SimpleNamespace(model_name_or_path="/orig/base"),
+            strategy_args=SimpleNamespace(strategy_name="megatron_train"),
+        )
+        actor_train_cfg = SimpleNamespace(
+            name="actor_train",
+            model_args=SimpleNamespace(model_name_or_path="/orig/base"),
+            strategy_args=SimpleNamespace(strategy_name="megatron_train"),
+        )
+        # OPD + LoRA style pipeline_config where student_train is shared in _reference_configs & reference.
+        opd_lora_pipe = SimpleNamespace(
+            student_train=student_train_cfg,
+            actor_train=student_train_cfg,
+            reference=student_train_cfg,
+            _reference_configs={"reference": student_train_cfg},
+        )
+        # Direct object identity shared in _reference_configs must return False.
+        assert helper(student_train_cfg, opd_lora_pipe) is False
+        # Serialized/deserialized copy (distinct object identity) must ALSO return False.
+        serialized_student = copy.deepcopy(student_train_cfg)
+        assert serialized_student is not student_train_cfg
+        assert helper(serialized_student, opd_lora_pipe) is False
+
+        # Distinct actor_train copy must return False.
+        actor_pipe = SimpleNamespace(
+            actor_train=actor_train_cfg,
+            reference=actor_train_cfg,
+            _reference_configs={"reference": actor_train_cfg},
+        )
+        assert helper(actor_train_cfg, actor_pipe) is False
+        serialized_actor = copy.deepcopy(actor_train_cfg)
+        assert serialized_actor is not actor_train_cfg
+        assert helper(serialized_actor, actor_pipe) is False
+
+        # Custom-named student_train aliased into _reference_configs: both direct and deserialized return False.
+        custom_student = SimpleNamespace(
+            name="custom_student",
+            strategy_args=SimpleNamespace(strategy_name="megatron_train"),
+        )
+        custom_pipe = SimpleNamespace(
+            student_train=custom_student,
+            reference=custom_student,
+            _reference_configs={"reference": custom_student},
+        )
+        assert helper(custom_student, custom_pipe) is False
+        assert helper(copy.deepcopy(custom_student), custom_pipe) is False
+
+        # Nameless SimpleNamespace without .name or reference_configs returns False without AttributeError.
+        nameless_wc = SimpleNamespace(model_args=SimpleNamespace(model_name_or_path="/orig/base"))
+        nameless_pipe = SimpleNamespace(resume_from_checkpoint="/ckpt", auto_resume=False)
+        assert helper(nameless_wc, nameless_pipe) is False
+        assert helper(None, nameless_pipe) is False
+        assert helper(nameless_wc, None) is False
+
+        # Reference configs (standard, OPD renamed, multi-teacher, *_infer) return True.
+        ref_wc = SimpleNamespace(name="reference", strategy_args=SimpleNamespace(strategy_name="megatron_infer"))
+        teacher_wc = SimpleNamespace(name="teacher", strategy_args=SimpleNamespace(strategy_name="megatron_train"))
+        infer_only_wc = SimpleNamespace(name="aux_eval", strategy_args=SimpleNamespace(strategy_name="fsdp2_infer"))
+        normal_pipe = SimpleNamespace(
+            actor_train=actor_train_cfg,
+            reference=teacher_wc,
+            _reference_configs={"default": teacher_wc},
+        )
+        assert helper(ref_wc, normal_pipe) is True
+        assert helper(teacher_wc, normal_pipe) is True
+        assert helper(copy.deepcopy(teacher_wc), normal_pipe) is True
+        assert helper(infer_only_wc, normal_pipe) is True
+
+
+def test_base_pipeline_download_models_skips_resume_ckpt_for_reference_only_node(monkeypatch):
+    bp_mod = _load_base_pipeline_module(monkeypatch)
+
+    dispatched: dict[str, set[str]] = {}
+
+    class _FakeDownloadRemote:
+        def __init__(self, pg_name: str):
+            self._pg_name = pg_name
+
+        def remote(self, model_name_or_paths):
+            dispatched[self._pg_name] = set(model_name_or_paths)
+            return self._pg_name
+
+    class _FakeDownloadFn:
+        @staticmethod
+        def options(scheduling_strategy):
+            return _FakeDownloadRemote(scheduling_strategy["pg"])
+
+    monkeypatch.setattr(bp_mod, "PlacementGroupSchedulingStrategy", lambda placement_group: {"pg": placement_group})
+    monkeypatch.setattr(bp_mod, "download_models", _FakeDownloadFn)
+    monkeypatch.setattr(bp_mod, "ray", SimpleNamespace(get=lambda refs: list(refs)))
+
+    actor_cfg = SimpleNamespace(
+        name="actor_train",
+        model_args=SimpleNamespace(model_name_or_path="/models/base"),
+        strategy_args=SimpleNamespace(strategy_name="megatron_train"),
+    )
+    ref_cfg = SimpleNamespace(
+        name="reference",
+        model_args=SimpleNamespace(model_name_or_path="/models/base"),
+        strategy_args=SimpleNamespace(strategy_name="megatron_infer"),
+    )
+    teacher_cfg = SimpleNamespace(
+        name="teacher-math",
+        model_args=SimpleNamespace(model_name_or_path="/models/teacher-math"),
+        strategy_args=SimpleNamespace(strategy_name="fsdp2_infer"),
+    )
+
+    pipe = bp_mod.BasePipeline.__new__(bp_mod.BasePipeline)
+    pipe.resume_from_checkpoint = "/ckpt/checkpoint-10"
+    pipe.pipeline_config = SimpleNamespace(
+        actor_train=actor_cfg,
+        reference=ref_cfg,
+        _reference_configs={"reference": ref_cfg, "math": teacher_cfg},
+    )
+
+    actor_cluster = SimpleNamespace(
+        worker_config=actor_cfg,
+        placement_groups=[[{"node_rank": 0, "placement_group": "pg-node-0"}]],
+    )
+    ref_only_cluster = SimpleNamespace(
+        worker_config=ref_cfg,
+        placement_groups=[[{"node_rank": 1, "placement_group": "pg-node-1"}]],
+    )
+    teacher_only_cluster = SimpleNamespace(
+        worker_config=teacher_cfg,
+        placement_groups=[[{"node_rank": 2, "placement_group": "pg-node-2"}]],
+    )
+
+    pipe.download_models(actor_cluster, ref_only_cluster, teacher_only_cluster)
+
+    assert dispatched["pg-node-0"] == {"/models/base", "/ckpt/checkpoint-10"}
+    assert dispatched["pg-node-1"] == {"/models/base"}
+    assert dispatched["pg-node-2"] == {"/models/teacher-math"}
+
+    # Colocated node (actor_train + reference on same node) still receives resume_from_checkpoint.
+    dispatched.clear()
+    ref_colocated = SimpleNamespace(
+        worker_config=ref_cfg,
+        placement_groups=[[{"node_rank": 0, "placement_group": "pg-node-0"}]],
+    )
+    pipe.download_models(ref_colocated, actor_cluster, ref_only_cluster)
+    assert dispatched["pg-node-0"] == {"/models/base", "/ckpt/checkpoint-10"}
+    assert dispatched["pg-node-1"] == {"/models/base"}

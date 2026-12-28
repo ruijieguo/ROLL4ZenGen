@@ -137,6 +137,59 @@ def _is_checkpoint_pinned(step: int, ckpt_dirs: List[str], work_root: str = None
     return False
 
 
+def _is_reference_worker_config(worker_config, pipeline_config) -> bool:
+    if worker_config is None:
+        return False
+
+    actor_train_cfg = getattr(pipeline_config, "actor_train", None)
+    student_train_cfg = getattr(pipeline_config, "student_train", None)
+    worker_name = getattr(worker_config, "name", None)
+    if (
+        worker_config is actor_train_cfg
+        or worker_config is student_train_cfg
+        or worker_name in ("actor_train", "student_train")
+    ):
+        return False
+
+    ref_names = {"reference"}
+    ref_cfg = getattr(pipeline_config, "reference", None)
+    if ref_cfg is not None and ref_cfg is not actor_train_cfg and ref_cfg is not student_train_cfg:
+        if worker_config is ref_cfg:
+            return True
+        ref_cfg_name = getattr(ref_cfg, "name", None)
+        if isinstance(ref_cfg_name, str) and ref_cfg_name:
+            ref_names.add(ref_cfg_name)
+
+    for attr in ("_reference_configs", "reference_configs"):
+        ref_cfgs = getattr(pipeline_config, attr, None)
+        if isinstance(ref_cfgs, dict):
+            items = ref_cfgs.items()
+        elif isinstance(ref_cfgs, (list, tuple, set)):
+            items = ((None, rc) for rc in ref_cfgs)
+        else:
+            continue
+        for key, rc in items:
+            if rc is None or rc is actor_train_cfg or rc is student_train_cfg:
+                continue
+            if worker_config is rc:
+                return True
+            if isinstance(key, str) and key:
+                ref_names.add(key)
+            rc_name = getattr(rc, "name", None)
+            if isinstance(rc_name, str) and rc_name:
+                ref_names.add(rc_name)
+
+    if isinstance(worker_name, str) and worker_name and worker_name in ref_names:
+        return True
+
+    strategy_args = getattr(worker_config, "strategy_args", None)
+    strategy_name = getattr(strategy_args, "strategy_name", None)
+    if isinstance(strategy_name, str) and strategy_name.endswith("_infer"):
+        return True
+
+    return False
+
+
 class BasePipeline:
     model_update_groups: List[ModelUpdateGroup] = []
     checkpoint_clusters: List = []
@@ -486,8 +539,10 @@ class BasePipeline:
     def download_models(self, *clusters: Cluster):
         node2pg: Dict[str, PlacementGroup] = {}
         node2model_names: Dict[str, set[str]] = defaultdict(set)
+        pipeline_config = getattr(self, "pipeline_config", None)
         for cluster in clusters:
             assert cluster.placement_groups is not None
+            is_reference_worker = _is_reference_worker_config(cluster.worker_config, pipeline_config)
             for pg_list in cluster.placement_groups:
                 assert len(pg_list) > 0
                 worker_nodes = set()
@@ -498,7 +553,7 @@ class BasePipeline:
                         node2pg[node_rank] = pg["placement_group"]
                         if cluster.worker_config.model_args.model_name_or_path:
                             node2model_names[node_rank].add(cluster.worker_config.model_args.model_name_or_path)
-                        if self.resume_from_checkpoint:
+                        if self.resume_from_checkpoint and not is_reference_worker:
                             node2model_names[node_rank].add(self.resume_from_checkpoint)
         ray.get(
             [
