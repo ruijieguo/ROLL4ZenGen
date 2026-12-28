@@ -1,11 +1,13 @@
 import gc
 import hashlib
 import json
+import re
 import time
 from collections import OrderedDict
 from typing import Iterable, Tuple
 
 import torch
+from packaging.version import Version
 from roll.platforms import current_platform
 from roll.third_party.vllm.compat import native_sleep, native_sleep_owns_buffers, native_wake_up
 from roll.third_party.vllm.compat import process_weights_after_loading as process_vllm_weights_after_loading
@@ -24,6 +26,96 @@ from roll.third_party.vllm.gdn_patcher import patch_gdn_attention
 patch_gdn_attention()
 
 logger = get_logger()
+
+_ROUTED_EXPERT_UPDATE_RE = re.compile(
+    r"(?:^|\.)layers\.(\d+)\.mlp\.experts\.(?:routed_experts\.)?"
+    r"(?:(\d+)\.)?(gate_up_proj|down_proj)(?:\.weight)?$"
+)
+_VLLM_V030_OR_NEWER = None
+
+
+def _is_vllm_030_or_newer() -> bool:
+    global _VLLM_V030_OR_NEWER
+    if _VLLM_V030_OR_NEWER is None:
+        try:
+            import vllm
+
+            _VLLM_V030_OR_NEWER = Version(str(vllm.__version__).split("+")[0]) >= Version("0.30")
+        except Exception:
+            _VLLM_V030_OR_NEWER = False
+    return _VLLM_V030_OR_NEWER
+
+
+def _collect_routed_expert_layers(model) -> dict:
+    layers = {}
+    for mod_name, mod in model.named_modules():
+        if (
+            hasattr(mod, "w13_weight")
+            and hasattr(mod, "w2_weight")
+            and hasattr(mod, "_map_global_expert_id_to_local_expert_id")
+        ):
+            match = re.search(r"(?:^|\.)layers\.(\d+)\.", mod_name)
+            if match:
+                layers.setdefault(int(match.group(1)), mod)
+    return layers
+
+
+def _copy_routed_expert_to_ascend_runtime_layout(mod, projection, tensor, global_expert=None) -> bool:
+    """Copy standard-layout expert weights into vLLM-Ascend's transposed runtime params.
+
+    vLLM-Ascend's `process_weights_after_loading` transposes w13/w2 to
+    [E, H, 2I] / [E, I, H] for the NPU grouped matmul, while the upstream
+    RoutedExperts weight loader still assumes the untransposed checkpoint
+    layout. Online updates therefore have to write the transposed slices
+    directly.
+    """
+    if projection == "gate_up_proj":
+        param = getattr(mod, "w13_weight", None)
+        if param is None or param.ndim != 3:
+            return False
+        if tensor.ndim == 2:
+            per_expert = [(global_expert, tensor)] if global_expert is not None else []
+        elif tensor.ndim == 3:
+            per_expert = [(global_expert if global_expert is not None else i, tensor[i]) for i in range(tensor.shape[0])]
+        else:
+            return False
+        hidden_2i_h = param.shape[1:]
+        for expert_id, weight in per_expert:
+            if weight.ndim != 2 or weight.shape != (hidden_2i_h[1], hidden_2i_h[0]):
+                return False
+        for expert_id, weight in per_expert:
+            local_e = mod._map_global_expert_id_to_local_expert_id(int(expert_id))
+            if local_e is None or local_e < 0 or local_e >= param.shape[0]:
+                continue
+            half = param.shape[2] // 2
+            if param.shape[2] != 2 * half or weight.shape[0] != 2 * half:
+                return False
+            param.data[local_e][:, :half].copy_(weight[:half].t())
+            param.data[local_e][:, half:].copy_(weight[half:].t())
+        return True
+
+    if projection == "down_proj":
+        param = getattr(mod, "w2_weight", None)
+        if param is None or param.ndim != 3:
+            return False
+        if tensor.ndim == 2:
+            per_expert = [(global_expert, tensor)] if global_expert is not None else []
+        elif tensor.ndim == 3:
+            per_expert = [(global_expert if global_expert is not None else i, tensor[i]) for i in range(tensor.shape[0])]
+        else:
+            return False
+        expected = (param.shape[2], param.shape[1])
+        for expert_id, weight in per_expert:
+            if weight.ndim != 2 or weight.shape != expected:
+                return False
+        for expert_id, weight in per_expert:
+            local_e = mod._map_global_expert_id_to_local_expert_id(int(expert_id))
+            if local_e is None or local_e < 0 or local_e >= param.shape[0]:
+                continue
+            param.data[local_e].copy_(weight.t())
+        return True
+
+    return False
 
 
 class TensorLoraManager:
@@ -103,8 +195,12 @@ class WorkerBase:
         # Convert to list for multiple iterations (draft model also needs the same weights)
         weights_list = list(weights)
 
+        if current_platform.is_npu() and _is_vllm_030_or_newer():
+            weights_list = self._consume_ascend_routed_expert_updates(weights_list)
+
         # Update target model (skips mtp.* prefixed weights via skip_prefixes)
-        self.model_runner.model.load_weights(weights=weights_list)
+        if weights_list:
+            self.model_runner.model.load_weights(weights=weights_list)
 
         # Update drafter model (MTP/EAGLE) if exists
         # Drafter models like EagleProposer and DraftModelProposer have a model attribute
@@ -203,15 +299,98 @@ class WorkerBase:
             return
         self.load_weights([(name, weight) for name, weight in named_params])
 
+    def _consume_ascend_routed_expert_updates(self, weights_list):
+        model = self.model_runner.model
+        layers = getattr(self, "_roll_routed_expert_layers", None)
+        if layers is None:
+            layers = _collect_routed_expert_layers(model)
+            self._roll_routed_expert_layers = layers
+        if not layers:
+            return weights_list
+
+        remaining, handled = [], 0
+        for name, tensor in weights_list:
+            match = _ROUTED_EXPERT_UPDATE_RE.search(name)
+            if match is None:
+                remaining.append((name, tensor))
+                continue
+            layer_idx = int(match.group(1))
+            mod = layers.get(layer_idx)
+            if mod is None:
+                remaining.append((name, tensor))
+                continue
+            global_expert = int(match.group(2)) if match.group(2) is not None else None
+            if _copy_routed_expert_to_ascend_runtime_layout(
+                mod, match.group(3), tensor, global_expert=global_expert
+            ):
+                handled += 1
+            else:
+                remaining.append((name, tensor))
+        if handled and not getattr(self, "_roll_routed_update_logged", False):
+            self._roll_routed_update_logged = True
+            logger.info(
+                "Direct routed-expert updates into Ascend runtime layout enabled (%d layers, %d weights this bucket)",
+                len(layers),
+                handled,
+            )
+        return remaining
+
     def process_weights_after_loading(self):
+        if _is_vllm_030_or_newer():
+            # Online routed-expert weights are written straight into the transposed runtime
+            # layout in load_weights; re-running the Ascend MoE repack here would transpose
+            # them a second time. Dense weights load in place without post-processing.
+            return
         device_config = self.device_config
         load_config = self.vllm_config.load_config
         load_device = device_config.device if load_config.device is None else load_config.device
+        # This hook runs on weight *updates*.  vLLM-Ascend's MoE repack transposes
+        # w13/w2 into the kernel layout that the first (load-time) pass established,
+        # so running it again transposes the already-transposed parameters and the
+        # grouped matmul then sees K=x_hidden against K=2*intermediate.  The module
+        # weight_loader already writes into those transposed parameters, so the
+        # update path must skip the repack entirely.
+        global _skip_ascend_moe_repack
+        _skip_ascend_moe_repack = True
+        clear_memory()
+        patch_ascend_moe_repack_scratch()
         process_vllm_weights_after_loading(
             self.model_runner.model,
             self.model_config,
             torch.device(load_device),
         )
+
+
+# Set once a weight update is in flight: the Ascend MoE layout conversion is a
+# load-time transform, not an idempotent per-update one.
+_skip_ascend_moe_repack = False
+
+
+def patch_ascend_moe_repack_scratch() -> None:
+    """Skip vLLM-Ascend's MoE layout repack on weight updates."""
+    if not current_platform.is_npu():
+        return
+    try:
+        from vllm_ascend.ops.fused_moe import fused_moe as ascend_fused_moe
+    except Exception:  # pragma: no cover - older vllm-ascend has no such module
+        return
+    method = getattr(
+        getattr(ascend_fused_moe, "AscendUnquantizedFusedMoEMethod", None),
+        "process_weights_after_loading",
+        None,
+    )
+    if method is None or getattr(method, "_roll_update_gated", False):
+        return
+
+    def process_weights_after_loading(self, layer):
+        if _skip_ascend_moe_repack:
+            return
+        method(self, layer)
+
+    process_weights_after_loading._roll_update_gated = True
+    ascend_fused_moe.AscendUnquantizedFusedMoEMethod.process_weights_after_loading = (
+        process_weights_after_loading
+    )
 
 
 class WorkerV1(WorkerBase):
