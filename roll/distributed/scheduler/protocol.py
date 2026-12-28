@@ -339,7 +339,9 @@ class DataProto:
                     logger.debug(f"[NPU] Converting Tensor {key} from int64 -> int32, shape={val.shape}")
                     self._batch[key] = val.to(torch.int32)
 
-        assert self._remote_batch is None or not current_platform.is_npu()
+        # Remote batches are allowed on NPU as well: the transfer queue runs on
+        # the host side (Ray/shared storage), and materialization already casts
+        # index tensors to int32, so nothing here touches a device kernel.
 
     def __repr__(self) -> str:
         return f"DataProto(batch={self._batch}, non_tensor_batch={self._non_tensor_batch}, remote_batch={self._remote_batch}, meta_info={self.meta_info})"

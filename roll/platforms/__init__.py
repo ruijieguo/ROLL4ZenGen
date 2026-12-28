@@ -18,13 +18,27 @@ def _init_platform() -> Platform:
     Detect and initialize the appropriate platform based on available devices.
 
     Priority:
-    1. CUDA (NVIDIA / AMD ROCm)
-    2. NPU (if torch_npu is installed)
+    1. NPU (torch_npu present and reporting devices)
+    2. CUDA (NVIDIA / AMD ROCm)
     3. CPU (fallback)
+
+    Ascend must be checked first: torch_npu's `transfer_to_npu` makes
+    `torch.cuda.is_available()` true and reports the NPU as an unrecognized
+    "CUDA" device, which used to fall through to UnknownPlatform (ray_device_key
+    "GPU"), hiding the node's NPU resources from Ray.
 
     Returns:
         An instance of a subclass of Platform corresponding to the detected hardware.
     """
+    try:
+        import torch_npu  # noqa: F401
+
+        if torch.npu.is_available():
+            logger.debug("Detected torch_npu device. Initializing NPU platform.")
+            return NpuPlatform()
+    except (ImportError, AttributeError, RuntimeError):
+        pass
+
     if torch.cuda.is_available():
         device_name = torch.cuda.get_device_name().upper()
         logger.debug(f"Detected CUDA device: {device_name}")
@@ -36,15 +50,9 @@ def _init_platform() -> Platform:
             return RocmPlatform()
         logger.warning("Unrecognized CUDA device. Falling back to UnknownPlatform.")
         return UnknownPlatform()
-    else:
-        try:
-            import torch_npu  # noqa: F401
 
-            logger.debug("Detected torch_npu. Initializing NPU platform.")
-            return NpuPlatform()
-        except ImportError:
-            logger.debug("No supported accelerator detected. Initializing CPU platform.")
-            return CpuPlatform()
+    logger.debug("No supported accelerator detected. Initializing CPU platform.")
+    return CpuPlatform()
 
 
 # Global singleton representing the current platform in use.
