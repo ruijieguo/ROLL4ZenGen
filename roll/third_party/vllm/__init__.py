@@ -35,7 +35,7 @@ if vllm_version.release[:2] == (0, 17):
 
 if Version("0.11.0") <= vllm_version < Version("0.11.1"):
     legacy_ray_executor_package = "roll.third_party.vllm.vllm_0_11_0"
-elif Version("0.15") <= vllm_version:
+elif Version("0.15") <= vllm_version < Version("0.30"):
     if Version("0.16").release <= vllm_version.release:
         import roll.third_party.vllm.patch_transformers # apply patch
 elif module_has_attributes(
@@ -66,6 +66,17 @@ if dev_build_ray_executor:
     )
 
 logger.info(f"Using vllm version {vllm.__version__}")
+
+# Ascend builds ship no Flash-Next model; wire the vendored package into vLLM's
+# config and architecture registries before any engine is created. vLLM 0.30
+# ships qwen4_exp natively and our NPU backend is part of that package.
+if vllm_version < Version("0.30"):
+    try:
+        from roll.third_party.vllm import qwen38_npu
+
+        qwen38_npu.install()
+    except Exception:
+        logger.exception("Qwen3.8-Flash-Next registration on NPU failed")
 
 # SP-MoE shared expert fix for Qwen3Next/Qwen3.5-MoE (vllm 0.21.0 upstream fix; self-guards on class existence)
 # TODO: can be removed when vllm >= 0.21.0
@@ -103,7 +114,7 @@ async def create_async_llm(resource_placement_groups: List[Dict], headless: bool
         kwargs, supports_attention_config="attention_config" in engine_arg_names
     )  # vllm<=0.12.0 does not have attention_config; explicit None opts out
     
-    if "moe_backend" not in kwargs and "moe_backend" in engine_arg_names:
+    if "moe_backend" not in kwargs and "moe_backend" in engine_arg_names and vllm_version < Version("0.29"):
         # vLLM0.20.0, remove this while >= 0.29: https://github.com/vllm-project/vllm/issues/45447
         kwargs["moe_backend"] = "triton"
     
