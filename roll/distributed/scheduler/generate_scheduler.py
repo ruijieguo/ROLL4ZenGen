@@ -811,8 +811,10 @@ class DynamicSamplingScheduler(RolloutMockMixin):
             # Implicitly wait until all running tasks finished when TaskGroup context exit.
 
     def get_epoch_indices(self, dataset_epoch: int) -> List[int]:
-        """Return the deterministic shuffled dataset indices for one dataset epoch."""
+        """Return the deterministic dataset indices for one dataset epoch."""
         epoch_indices = list(self.indices)
+        if getattr(self.pipeline_config, "ordered_dataset_sampling", False):
+            return epoch_indices
         rng = random.Random(self.pipeline_config.seed + dataset_epoch)
         rng.shuffle(epoch_indices)
         return epoch_indices

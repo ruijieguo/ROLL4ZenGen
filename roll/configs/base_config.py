@@ -114,6 +114,15 @@ class BaseConfig(ScheduleConfig):
         default=42,
         metadata={"help": "Random seed for initializations."}
     )
+    ordered_dataset_sampling: bool = field(
+        default=False,
+        metadata={
+            "help": (
+                "If True, iterate the training dataset in its original order instead of the "
+                "seeded per-epoch shuffle."
+            )
+        },
+    )
     rpc_timeout: int = field(
         default=3600,
         metadata={"help": "Timeout duration for RPC calls in seconds."}
