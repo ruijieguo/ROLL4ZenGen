@@ -366,7 +366,7 @@ class MegatronInferStrategy(InferenceStrategy):
                 data_iterator=data_iterator,
                 model=self.model.get_models(),
                 num_microbatches=num_microbatches,
-                seq_length=self.seq_length,
+                seq_length=self._batch_seq_length(batch),
                 micro_batch_size=micro_batch_size,
                 forward_only=True,
             )
@@ -1603,6 +1603,20 @@ class MegatronTrainStrategy(MegatronInferStrategy, TrainStrategy):
         dist.barrier()
         clear_memory(clear_host_memory=True)
 
+    def _batch_seq_length(self, batch: DataProto) -> int:
+        """Sequence length the batch actually carries.
+
+        The SFT collator pads each batch to its own longest sample, aligned to
+        TP*CP*2, so the tensors no longer fill the configured window. Anything
+        unusable (longer than the configured maximum, or misaligned) falls back to
+        the configured length rather than guessing.
+        """
+        seq_length = int(batch.batch["input_ids"].size(1))
+        alignment = mpu.get_tensor_model_parallel_world_size() * mpu.get_context_parallel_world_size() * 2
+        if seq_length > self.seq_length or seq_length % alignment:
+            return self.seq_length
+        return seq_length
+
     def train_step(self, batch: DataProto, loss_func: Callable):
         self.model.train()
 
@@ -1657,7 +1671,7 @@ class MegatronTrainStrategy(MegatronInferStrategy, TrainStrategy):
             data_iterator=data_iterator,
             model=self.model.get_models(),
             num_microbatches=num_microbatches,
-            seq_length=self.seq_length,
+            seq_length=self._batch_seq_length(batch),
             micro_batch_size=mini_batch_size,
             forward_only=False,
         )
@@ -1820,8 +1834,30 @@ class MegatronTrainStrategy(MegatronInferStrategy, TrainStrategy):
         if include_frozen_parameters and (include is None or OffloadStateType.model_params in include):
             reload_megatron_no_grad_module(model_chunks=self.model.get_models(), backend=backend)
 
+    def _keeps_model_params_resident(self) -> bool:
+        """Separated deployment + CPU-master export: keep the bf16 image on device.
+
+        With an infer engine on its own devices nothing else needs these cards, and
+        `model_update` streams from the CPU FP32 masters, so parking the bf16 DDP
+        image only buys a D2H (worst rank 194.8 s) that the next forward must undo.
+        Keyed on the pipeline's colocation flag so every rank reaches the same answer.
+        """
+        if not self.worker_config.strategy_args.strategy_config.get("offload_model_from_cpu_master", False):
+            return False
+        pipeline_config = getattr(getattr(self, "worker", None), "pipeline_config", None)
+        if pipeline_config is None:
+            return False
+        return not pipeline_config.is_actor_infer_colocated
+
     def offload_states(self, include=None, include_frozen_parameters=True):
         """Offload states to backend."""
+        if self._keeps_model_params_resident():
+            include = (
+                [OffloadStateType.other_params, OffloadStateType.optimizer_states]
+                if not include
+                else [state for state in include if state != OffloadStateType.model_params]
+            )
+            include_frozen_parameters = False
         backend = self._get_offload_backend()
         key_prefix = self._get_offload_key_prefix()
         self.optimizer._offload_backend = backend
