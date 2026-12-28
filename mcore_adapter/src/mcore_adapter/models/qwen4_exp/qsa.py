@@ -311,7 +311,7 @@ def default_indexer_temperature(head_dim: int) -> float:
 
 
 def indexer_distillation_loss(index_query, index_key, selection, query, key, lse,
-                             *, temperature=1.0, tile_size=16, loss_mask=None, tp_group=None):
+                             *, temperature=1.0, tile_size=128, loss_mask=None, tp_group=None):
     """Train selected indexer blocks against the detached QSA teacher (Eq17–20).
 
     Teacher probabilities are reconstructed a bounded query tile at a time from
@@ -320,6 +320,16 @@ def indexer_distillation_loss(index_query, index_key, selection, query, key, lse
     all query/block pairs. Tail tokens affect LSE but never enter the block KL.
     ``temperature`` has no reference-matching default here; callers configuring
     real training must resolve it via :func:`default_indexer_temperature`.
+
+    The teacher pass runs over all tiles before the single cross-rank reduction,
+    because the reduction is elementwise and the tiles are disjoint pieces of the
+    same tensor: one all-reduce of the whole tensor is exactly the per-tile
+    all-reduce sequence it replaces, minus one collective per tile.
+
+    Which teacher form is cheaper depends on the sequence: when the token budget
+    covers the whole sequence the dense form scores each key once, otherwise the
+    per-query gather avoids rescoring keys no query selects. Both forms produce
+    the same probabilities up to float rounding.
     """
     from torch.utils.checkpoint import checkpoint
     if temperature <= 0 or tile_size < 1:
@@ -334,7 +344,8 @@ def indexer_distillation_loss(index_query, index_key, selection, query, key, lse
     selected_count = selection.selected_blocks.shape[-1]
     if selected_count == 0:
         return (index_query.sum() + index_key.sum()) * 0.0
-    block_tokens = visible_block_tokens(selection.valid, selection.block_size)
+    block_size = selection.block_size
+    block_tokens = visible_block_tokens(selection.valid, block_size)
     kv_heads, dim = key.shape[1], key.shape[-1]
     groups = query.shape[1] // kv_heads
     batch_ids = torch.arange(batch, device=query.device)[:, None, None]
@@ -349,26 +360,70 @@ def indexer_distillation_loss(index_query, index_key, selection, query, key, lse
         per_row = (teacher * (teacher.clamp_min(1e-12).log() - log_q)).sum(-1)
         return (per_row * row_mask).sum()
 
-    for start in range(0, seq, tile_size):
-        end = min(seq, start+tile_size)
-        selected = selection.selected_blocks[:, start:end]
-        mask = selected.ge(0)
-        with torch.no_grad():
-            positions = block_tokens[batch_ids, selected.clamp_min(0)].flatten(-2)
-            key_tokens = key.detach().transpose(1, 2)[batch_ids, positions]
-            # [B,Q,KV,G,D] @ [B,Q,KV,D,selected_tokens]. No KV head replication.
+    positions_all = block_tokens[batch_ids, selection.selected_blocks.clamp_min(0)].flatten(-2)
+    # The dense score axis is ordered by block, which after padding no longer
+    # matches token positions; gather by the block-major slot index instead.
+    sub_block = torch.arange(block_size, device=query.device)
+    dense_index = (selection.selected_blocks.clamp_min(0)[..., None] * block_size + sub_block).flatten(-2)
+    selected_tokens = selected_count * block_size
+    token_prob = torch.empty(batch, seq, selected_tokens, device=query.device, dtype=torch.float32)
+    key_t = key.detach().transpose(1, 2)
+    # Short sequences with a budget that covers them: score every visible key once
+    # and gather the selected columns, which needs no per-token key gather. Long
+    # sequences see a budget far below the sequence, so that dense pass would
+    # rescore keys nobody selects; there the per-query gather costs
+    # seq * budget * dim instead of seq * seq * dim. On NPU the per-query gather
+    # launches thousands of tiny M=groups GEMMs, which is far slower than one
+    # dense GEMM per tile, so use the dense form unconditionally there.
+    dense_teacher = selected_tokens >= seq or query.device.type == "npu"
+    key_dense = None
+    if dense_teacher:
+        key_dense = key_t[torch.arange(batch, device=query.device)[:, None], block_tokens.flatten(-2)]
+        key_dense = key_dense.permute(0, 2, 3, 1)
+    with torch.no_grad():
+        for start in range(0, seq, tile_size):
+            end = min(seq, start + tile_size)
             q = query.detach()[:, :, start:end].transpose(1, 2).reshape(batch, end-start, kv_heads, groups, dim)
-            k = key_tokens.permute(0, 1, 3, 4, 2)
-            logits = torch.matmul(q.float(), k.float()) * dim**-0.5
             normalizer = lse.detach()[:, :, start:end].transpose(1, 2).reshape(batch, end-start, kv_heads, groups, 1)
-            token_prob = (logits - normalizer).exp().nan_to_num(0.0, posinf=0.0).sum((2, 3))
-            if tp_group is not None and torch.distributed.get_world_size(tp_group) > 1:
-                torch.distributed.all_reduce(token_prob, group=tp_group)
-            block_prob = token_prob.reshape(batch, end-start, selected_count, selection.block_size).amax(-1)
-            block_prob = block_prob.masked_fill(~mask, 0)
-            teacher = block_prob / block_prob.sum(-1, keepdim=True).clamp_min(torch.finfo(torch.float32).tiny)
-        total = total + checkpoint(student_tile, index_query[:, start:end], index_key,
-                                   selected, teacher, active[:, start:end], use_reentrant=False)
+            if dense_teacher:
+                # [B,Q,KV,G,D] @ [B,KV,D,seq] -> [B,Q,KV,G,seq]
+                logits = torch.einsum("btkqd,bkds->btkqs", q.float(), key_dense.float()) * dim**-0.5
+                prob = (logits - normalizer).exp().nan_to_num(0.0, posinf=0.0).sum((2, 3))
+                token_prob[:, start:end] = torch.gather(prob, -1, dense_index[:, start:end])
+            else:
+                # [B,Q,KV,G,D] @ [B,Q,KV,D,selected_tokens]. No KV head replication.
+                key_tokens = key_t[batch_ids, positions_all[:, start:end]]
+                k = key_tokens.permute(0, 1, 3, 4, 2)
+                logits = torch.matmul(q.float(), k.float()) * dim**-0.5
+                token_prob[:, start:end] = (logits - normalizer).exp().nan_to_num(0.0, posinf=0.0).sum((2, 3))
+        if tp_group is not None and torch.distributed.get_world_size(tp_group) > 1:
+            torch.distributed.all_reduce(token_prob, group=tp_group)
+        block_prob = token_prob.reshape(batch, seq, selected_count, block_size).amax(-1)
+        block_prob = block_prob.masked_fill(~selection.selected_blocks.ge(0), 0)
+        teacher = block_prob / block_prob.sum(-1, keepdim=True).clamp_min(torch.finfo(torch.float32).tiny)
+
+    if query.device.type == "npu":
+        index_key_t = index_key.float().transpose(1, 2)
+        num_blocks = index_key.shape[1]
+        safe_min = torch.finfo(torch.float32).min
+        for start in range(0, seq, tile_size):
+            end = min(seq, start + tile_size)
+            selected = selection.selected_blocks[:, start:end]
+            mask = selected.ge(0)
+            iq = index_query[:, start:end].float().reshape(batch, (end - start) * index_heads, index_dim)
+            scores_all = torch.matmul(iq, index_key_t).reshape(batch, end - start, index_heads, num_blocks)
+            scores = torch.gather(scores_all.relu().sum(-2) / temperature, -1, selected.clamp_min(0))
+            safe = scores.masked_fill(~mask, safe_min)
+            log_q = safe.log_softmax(-1)
+            t = teacher[:, start:end]
+            per_row = (t * (t.clamp_min(1e-12).log() - log_q)).sum(-1)
+            total = total + (per_row * active[:, start:end]).sum()
+    else:
+        for start in range(0, seq, tile_size):
+            end = min(seq, start + tile_size)
+            selected = selection.selected_blocks[:, start:end]
+            total = total + checkpoint(student_tile, index_query[:, start:end], index_key,
+                                       selected, teacher[:, start:end], active[:, start:end], use_reentrant=False)
     return total / denominator
 
 
