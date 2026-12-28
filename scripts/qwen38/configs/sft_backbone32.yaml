@@ -63,8 +63,8 @@ sft_train:
     flash_attn: sdpa
   training_args:
     num_train_epochs: 1
-    per_device_train_batch_size: 1
-    gradient_accumulation_steps: 2
+    per_device_train_batch_size: ${oc.decode:${oc.env:ROLL_PER_DEVICE_BS,1}}
+    gradient_accumulation_steps: ${oc.decode:${oc.env:ROLL_GA_STEPS,2}}
     learning_rate: 1.0e-6
     lr_scheduler_type: constant
     warmup_steps: 0
@@ -100,7 +100,7 @@ sft_train:
         recompute_granularity: full
         recompute_method: uniform
         recompute_num_layers: 1
-        checkpoint_cpu_offload: true
+        checkpoint_cpu_offload: ${oc.decode:${oc.env:ROLL_CPU_CKPT_OFFLOAD,true}}
         vocab_loss_chunk_size: 256
         qsa_indexer_kl_coef: 0.01
         # qwen4_exp defaults this to true, which routes MoE chunk sorting into

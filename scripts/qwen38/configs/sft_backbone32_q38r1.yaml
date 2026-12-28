@@ -1,0 +1,106 @@
+# Real-data run: lishitian round-1 Flash-Next SFT mix (4957 rows, split 4709/248).
+# Differences from sft_backbone32.yaml are only the three that this dataset needs:
+#   * prompt/response/system keys (the jsonl uses prompt/response/system, not instruction/output)
+#   * qwen3 template (responses carry <think> traces; native_nonthinking would supervise them as content)
+#   * sequence_length 8192 (rows run up to 8192 tokens; the old 2048 silently truncated the CoT tail)
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+
+exp_name: ${oc.env:ROLL_EXPERIMENT_NAME,qwen38-backbone-32-q38r1}
+seed: 42
+logging_dir: ./output/logs
+output_dir: ${oc.env:ROLL_OUTPUT_DIR,./output/qwen38-backbone-32-q38r1}
+pretrain: ${oc.env:MODEL_PATH}
+track_with: stdout
+num_gpus_per_node: 8
+rpc_timeout: 14400
+max_steps: ${oc.decode:${oc.env:ROLL_MAX_STEPS,100}}
+save_steps: ${oc.decode:${oc.env:ROLL_SAVE_STEPS,50}}
+eval_steps: ${oc.decode:${oc.env:ROLL_EVAL_STEPS,50}}
+logging_steps: 1
+max_ckpt_to_keep: 1
+resume_from_checkpoint: ${oc.decode:${oc.env:ROLL_RESUME_DIR,false}}
+checkpoint_config:
+  type: file_system
+  output_dir: ${oc.env:ROLL_CKPT_DIR,/out/ckpt}
+  async_upload: false
+sequence_length: ${oc.decode:${oc.env:ROLL_SEQUENCE_LENGTH,8192}}
+prompt_key: prompt
+response_key: response
+system_key: system
+global_template: qwen3
+
+system_envs:
+  TORCH_COMPILE_DISABLE: '0'
+  NVTE_TORCH_COMPILE: '0'
+  TOKENIZERS_PARALLELISM: 'false'
+  CUDA_DEVICE_MAX_CONNECTIONS: '1'
+  PYTORCH_CUDA_ALLOC_CONF: 'expandable_segments:True'
+  OMP_NUM_THREADS: '2'
+
+validation:
+  data_args:
+    file_name: ${oc.env:ROLL_SFT_HELDOUT,output/q38r1/heldout.jsonl}
+    template: qwen3
+
+sft_train:
+  model_args:
+    dtype: bf16
+    attn_implementation: sdpa
+    flash_attn: sdpa
+  training_args:
+    num_train_epochs: 1
+    per_device_train_batch_size: ${oc.decode:${oc.env:ROLL_PER_DEVICE_BS,1}}
+    gradient_accumulation_steps: ${oc.decode:${oc.env:ROLL_GA_STEPS,2}}
+    learning_rate: 1.0e-6
+    lr_scheduler_type: constant
+    warmup_steps: 0
+    weight_decay: 0.0
+  data_args:
+    file_name: ${oc.env:ROLL_SFT_TRAIN_DATA,output/q38r1/train.jsonl}
+    template: qwen3
+    preprocessing_num_workers: 1
+  strategy_args:
+    strategy_name: megatron_train
+    strategy_config:
+      tensor_model_parallel_size: 4
+      pipeline_model_parallel_size: 1
+      context_parallel_size: 1
+      expert_model_parallel_size: 8
+      expert_tensor_parallel_size: 4
+      sequence_parallel: true
+      moe_grouped_gemm: true
+      moe_token_dispatcher_type: alltoall
+      use_distributed_optimizer: true
+      accumulate_allreduce_grads_in_fp32: false
+      optimizer_cpu_offload: true
+      optimizer_offload_fraction: 1.0
+      use_precision_aware_optimizer: true
+      overlap_cpu_optimizer_d2h_h2d: true
+      bounded_cpu_grad_staging: true
+      bf16: true
+      save_only_model: false
+      ckpt_format: torch_dist
+      additional_configs:
+        perform_initialization: false
+        gradient_accumulation_fusion: false
+        recompute_granularity: full
+        recompute_method: uniform
+        recompute_num_layers: 1
+        checkpoint_cpu_offload: ${oc.decode:${oc.env:ROLL_CPU_CKPT_OFFLOAD,true}}
+        vocab_loss_chunk_size: 256
+        qsa_indexer_kl_coef: 0.01
+        moe_permute_fusion: false
+  use_sequence_packing: false
+  use_remove_padding: false
+  # Dynamic batching groups rows of similar length into micro-batches and narrows
+  # each one to its own length. Without it the collator pads all 16 rows of the
+  # global batch to the longest row, so every sample pays that length.
+  use_dynamic_batching_in_train: ${oc.decode:${oc.env:ROLL_DYNAMIC_BATCH,false}}
+  max_tokens_per_microbatch_in_train: ${oc.decode:${oc.env:ROLL_MAX_TOKENS_PER_MB,16384}}
+  # Must stay a multiple of TP4 x CP1 x 2 = 8, the alignment `_batch_seq_length` enforces.
+  sequence_length_round_in_train: ${oc.decode:${oc.env:ROLL_SEQ_ROUND,8}}
+  device_mapping: list(range(0,${oc.decode:${oc.env:ROLL_DEVICE_COUNT,8}}))
+  infer_batch_size: 1

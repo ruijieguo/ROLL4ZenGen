@@ -903,17 +903,31 @@ class DataCollatorForSFT(DataCollatorWithPaddingForPaddedKeys):
         features = [{key: value[:self.max_length] if key in self.padded_keys else value
                      for key, value in feature.items() if key != "labels"}
                     for feature in features]
-        padded_batch = super().__call__(features)
+        # Pad to this batch's longest sequence (rounded up to the requested
+        # multiple) rather than to the configured maximum: the tail is masked out
+        # of the loss, so a fixed maximum makes the model compute mostly on
+        # padding. The alignment multiple keeps the length usable by
+        # tensor/context parallelism and sequence parallelism.
+        longest_key = "input_ids" if "input_ids" in self.padded_keys else self.padded_keys[0]
+        target = max(len(feature[longest_key]) for feature in features)
+        if self.pad_to_multiple_of:
+            target = -(-target // self.pad_to_multiple_of) * self.pad_to_multiple_of
+        target = min(target, self.max_length)
+        configured_max_length = self.max_length
+        try:
+            self.max_length = target
+            padded_batch = super().__call__(features)
+        finally:
+            self.max_length = configured_max_length
         padded_labels = []
         for label in labels:
             seq_len = len(label)
-            if seq_len > self.max_length:
-                padded_labels.append(label[:self.max_length])
+            if seq_len > target:
+                padded_labels.append(label[:target])
             else:
-                padded_labels.append(label + [self.label_pad_token_id] * (self.max_length - seq_len))
-        
-        padded_batch.update({"labels": torch.tensor(padded_labels, dtype=torch.int64)})
+                padded_labels.append(label + [self.label_pad_token_id] * (target - seq_len))
 
+        padded_batch.update({"labels": torch.tensor(padded_labels, dtype=torch.int64)})
         if self.shift_feature:
             labels = padded_batch.pop("labels")
             labels = labels[:, 1:]

@@ -20,6 +20,7 @@ from roll.pipeline.sft.step_planning import resolve_sft_step_plan
 from roll.utils.constants import IGNORE_INDEX
 from roll.utils.logging import get_logger
 from roll.utils.metrics.metrics_manager import MetricsManager
+from roll.utils.dynamic_batching import dynamic_batching_shard
 from roll.utils.functionals import batch_balance, reduce_metrics
 from roll.utils.worker_state import WorkerState
 
@@ -142,10 +143,21 @@ class SFTPipeline(BasePipeline):
             encode_function,
             num_proc=self.pipeline_config.sft_train.data_args.preprocessing_num_workers)
 
+        # Pad each batch to its own longest sequence, aligned to what TP/CP and
+        # sequence parallelism need, instead of always padding to the configured
+        # maximum sequence length.
+        strategy_config_for_padding = getattr(
+            self.pipeline_config.sft_train.strategy_args, "strategy_config", {}) or {}
+        sequence_alignment = (
+            int(strategy_config_for_padding.get("tensor_model_parallel_size", 1))
+            * int(strategy_config_for_padding.get("context_parallel_size", 1))
+            * 2
+        )
         data_collator = DataCollatorForSFT(
             tokenizer=self.tokenizer,
             padding="max_length",
             max_length=self.pipeline_config.sequence_length,
+            pad_to_multiple_of=sequence_alignment,
             padded_keys=["input_ids", "attention_mask"],
             label_pad_token_id=IGNORE_INDEX,
         )
@@ -316,6 +328,23 @@ class SFTPipeline(BasePipeline):
                     batch_balance_metrics = batch_balance(batch, dp_size=self.sft_train.dp_size,
                                                           minibatch_size=self.global_train_batch_size)
                     metrics_mgr.add_metrics(batch_balance_metrics)
+                    if self.pipeline_config.sft_train.use_dynamic_batching_in_train:
+                        # Collation pads the whole 16-row global batch to its longest row,
+                        # so with per_device_bs=1 every sample still pays that length.
+                        # Grouping by length here and narrowing per micro-batch keeps the
+                        # padded tokens close to the real ones (metrics below quantify it).
+                        strategy_config = getattr(
+                            self.pipeline_config.sft_train.strategy_args, "strategy_config", {}) or {}
+                        batch, dynamic_metrics = dynamic_batching_shard(
+                            batch,
+                            self.sft_train.dp_size,
+                            self.pipeline_config.sft_train.max_tokens_per_microbatch_in_train,
+                            self.pipeline_config.sft_train.sequence_length_round_in_train,
+                            strategy_config.get("pipeline_model_parallel_size", 1),
+                            strategy_config.get("virtual_pipeline_model_parallel_size", None),
+                            "sft_train/train_step",
+                        )
+                        metrics_mgr.add_metrics(dynamic_metrics)
                     train_metrics_refs = self.sft_train.train_step(batch, blocking=False)
                     train_metrics = DataProto.materialize_concat(data_refs=train_metrics_refs)
                     train_metrics = train_metrics.meta_info.pop("metrics", {})
