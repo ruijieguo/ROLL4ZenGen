@@ -96,7 +96,7 @@ class MultipleChoiceBoxedRuleRewardWorker(Worker):
         response_text_list = self.tokenizer.batch_decode(data.batch["responses"], skip_special_tokens=True)
         batch_size = len(response_text_list)
 
-        prompts = data.non_tensor_batch["prompt"]
+        prompts = self.tokenizer.batch_decode(data.batch["prompts"], skip_special_tokens=False)
         ground_truths = data.non_tensor_batch["ground_truth"]
         tags = data.non_tensor_batch["tag"]
 
@@ -146,7 +146,7 @@ class MultipleChoiceBoxedRuleRewardWorker(Worker):
 
         token_level_rewards = torch.zeros_like(data.batch["responses"], dtype=torch.float16)
         scores = torch.tensor(scores, dtype=torch.float16)
-        response_level_rewards = torch.zeros_like(scores, dtype=torch.float16)
+        response_level_rewards = scores.clone()
         # 5) 将这些张量打包进同一个字典
         # TODO: 不同的reward worker的output是否需要统一output，或者有没有自适应的办法，避免在新增监控量时每个worker都需要修改
         output_tensors = {

@@ -116,12 +116,14 @@ def _extract_after_last_end_think(response: str, prompt: str, start_think: str='
     else:
         # 2. 如果没找到 '</think>'，则尝试按最后一个 '\n\n' 分割
         _before_newline, sep_newline, after_newline = response.rpartition('\n\n')
-        if sep_newline:
-            # 如果找到了 '\n\n'，返回它后面的部分，并清理首尾空格
+        if sep_newline and after_newline.strip():
+            # 如果找到了 '\n\n' 且有后续正文，返回它后面的部分
             return after_newline.strip()
         else:
-            # 3. 如果连 '\n\n' 都没找到，则返回空字符串
-            return ""
+            # 3. 既没有思考段分隔也没有空行正文：直接作答模板（native_nonthinking）
+            #    会把答案写在同一行（如 `\boxed{2}<|im_end|>`），此时响应本身就是要
+            #    校验的答案；返回空串会让所有直接作答样本都被判错。
+            return response.strip()
 
 def _hf_verify_math_sample(response, answer, result, prompt):
     try:
