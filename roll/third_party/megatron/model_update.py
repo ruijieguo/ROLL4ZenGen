@@ -46,6 +46,54 @@ def _get_hf_convert_kwargs(models: list[McaGPTModel], kwargs: Optional[dict[str,
     return convert_kwargs
 
 
+_QWEN4_HF_MODEL_TYPES = ("qwen4_exp", "qwen3_5_moe")
+_vllm_fusion_reason_logged = False
+
+
+def _vllm_fusion_reason(models: list[McaGPTModel]) -> Optional[str]:
+    # hf_model_type alone is not reliable: on the RLVR path the config is built
+    # from the yaml + checkpoint config.json, where the field can carry the HF-side
+    # family name or be absent. A missed detection silently sends unfused names the
+    # vLLM side cannot merge (HC down+inject live in different buckets).
+    cfg = models[0].config
+    hc_count = getattr(cfg, "hc_count", None)
+    if hc_count:
+        return f"hc_count={hc_count}"
+    layer_types = getattr(cfg, "layer_types", None) or []
+    if any(str(t) == "linear_attention" for t in layer_types):
+        return "layer_types contains linear_attention"
+    if getattr(cfg, "linear_attention_freq", None):
+        return f"linear_attention_freq={cfg.linear_attention_freq}"
+    hf_model_type = getattr(cfg, "hf_model_type", None)
+    if hf_model_type in _QWEN4_HF_MODEL_TYPES:
+        return f"hf_model_type={hf_model_type}"
+    return None
+
+
+def _needs_vllm_fusion(models: list[McaGPTModel]) -> bool:
+    """Only the online vLLM sync wants fused names; disk exports keep HF layout."""
+    global _vllm_fusion_reason_logged
+    reason = _vllm_fusion_reason(models)
+    if reason is None:
+        if not _vllm_fusion_reason_logged:
+            _vllm_fusion_reason_logged = True
+            logger.info(
+                "vLLM weight fusion disabled: no qwen4_exp signal on the model config (hf_model_type=%r)",
+                getattr(models[0].config, "hf_model_type", None),
+            )
+        return False
+    if not _vllm_fusion_reason_logged:
+        _vllm_fusion_reason_logged = True
+        logger.info("vLLM weight fusion enabled for model update (%s)", reason)
+    return True
+
+
+def _make_vllm_fuser():
+    from mcore_adapter.models.qwen4_exp.vllm_fusion import VllmWeightFuser
+
+    return VllmWeightFuser()
+
+
 def gather_and_convert_weights(
     weights_info: list[tuple[str, torch.Tensor]],
     model_converter: ModelConverter,
@@ -138,6 +186,7 @@ def _gather_hf_weights(
     named_weights: list[tuple[str, torch.Tensor]],
     buffer_size: Optional[int] = None,
     weight_provider=None,
+    fuse_for_vllm: bool = False,
     **kwargs,
 ):
     mca_config = model_converter.mca_config
@@ -185,8 +234,18 @@ def _gather_hf_weights(
     if mca_config.expert_model_parallel_size is not None and mca_config.expert_model_parallel_size > 1:
         ep_group = mpu.get_expert_model_parallel_group()
 
-    yield from _process_and_yield_weights(expert_weights_with_info, mpu.get_expert_tensor_parallel_group(), ep_group)
-    yield from _process_and_yield_weights(other_weights_with_info, mpu.get_tensor_model_parallel_group())
+    fuser = _make_vllm_fuser() if fuse_for_vllm else None
+
+    def _emit(weights_info, group=None, ep_group=None):
+        for bucket in _process_and_yield_weights(weights_info, group, ep_group):
+            yield fuser.feed(bucket) if fuser is not None else bucket
+
+    yield from _emit(expert_weights_with_info, mpu.get_expert_tensor_parallel_group(), ep_group)
+    yield from _emit(other_weights_with_info, mpu.get_tensor_model_parallel_group())
+    if fuser is not None:
+        leftover = fuser.flush()
+        if leftover:
+            yield leftover
 
 
 def _iter_vp_stage_named_weights(models: list[McaGPTModel], model_converter: ModelConverter):
@@ -202,7 +261,8 @@ def _iter_vp_stage_named_weights(models: list[McaGPTModel], model_converter: Mod
             yield mcore_name, weight
 
 
-def gather_pp_stage_hf_weights(models: list[McaGPTModel], buffer_size, weight_provider=None, **kwargs):
+def gather_pp_stage_hf_weights(models: list[McaGPTModel], buffer_size, weight_provider=None,
+                               fuse_for_vllm: bool = False, **kwargs):
     # gather tp&ep weights, not including pipeline parallel
     if not mpu.model_parallel_is_initialized():
         raise RuntimeError("Model parallelism must be initialized before save as hf inflight.")
@@ -212,7 +272,7 @@ def gather_pp_stage_hf_weights(models: list[McaGPTModel], buffer_size, weight_pr
     model_converter = ModelConverter(model_config, to_hf=True, efficient_mode=True)
     yield from _gather_hf_weights(
         model_converter, list(_iter_vp_stage_named_weights(models, model_converter)), buffer_size,
-        weight_provider=weight_provider, **convert_kwargs
+        weight_provider=weight_provider, fuse_for_vllm=fuse_for_vllm, **convert_kwargs
     )
 
 
@@ -265,8 +325,16 @@ def gather_all_hf_weights(models: list[McaGPTModel], buffer_size: int, weights_m
 
     pp_size = models[0].config.pipeline_model_parallel_size
     if pp_size <= 1:
-        yield from gather_pp_stage_hf_weights(models, buffer_size, weight_provider=weight_provider, **convert_kwargs)
+        yield from gather_pp_stage_hf_weights(
+            models, buffer_size, weight_provider=weight_provider,
+            fuse_for_vllm=_needs_vllm_fusion(models), **convert_kwargs,
+        )
         return
+
+    if _needs_vllm_fusion(models):
+        raise NotImplementedError(
+            "vLLM weight fusion assumed PP1; the PP>1 gather path does not fuse yet"
+        )
 
     if weight_provider is not None:
         raise ValueError("CPU master weight streaming currently requires PP1")
@@ -395,6 +463,9 @@ class MegatronWeightUpdater:
         self._model_update_locker = Locker.options(
             name="model_update_locker", get_if_exists=True, namespace=RAY_NAMESPACE
         ).remote()
+        # Logged at setup so a missed fusion is visible long before the first
+        # model update spends a full bucket stream on unfused names.
+        _needs_vllm_fusion(self.models_unwrapped)
         if not (
             mpu.get_data_parallel_rank(with_context_parallel=True) == 0 and mpu.get_tensor_model_parallel_rank() == 0
         ):
@@ -514,6 +585,7 @@ class MegatronWeightUpdater:
         peft_config = self.models_unwrapped[0].peft_config.get("default", None) if is_lora else None
         for hf_named_weights in gather_pp_stage_hf_weights(
             self.models_unwrapped, buffer_size=self._model_update_buffer_size, weight_provider=weight_provider,
+            fuse_for_vllm=_needs_vllm_fusion(self.models_unwrapped),
         ):
             if not self._broadcast_workers:
                 continue
