@@ -560,9 +560,16 @@ class RLVRPipeline(BasePipeline):
                 )
 
                 # 先model update，resume时不需要保存infer cluster的状态
+                # Only a colocated engine needs the memory back.  With actor_infer on
+                # its own devices the trainer's bf16 DDP image has no second tenant to
+                # park for, and model_update already streams from the CPU FP32 masters
+                # (`offload_model_from_cpu_master`), so offloading here buys nothing and
+                # costs a measured D2H (worst rank 194.8 s) plus a rebuild inside the
+                # first train micro-batch.
                 if self.pipeline_config.adv_estimator == "gae":
                     self.critic.offload_states(blocking=True)
-                self.actor_train.offload_states(blocking=True)
+                if self.pipeline_config.is_actor_infer_colocated:
+                    self.actor_train.offload_states(blocking=True)
 
                 with Timer(name="step_stop_server", logger=None) as step_stop_server_timer, \
                         tracer.start_as_current_span("stop_server"):
@@ -582,6 +589,8 @@ class RLVRPipeline(BasePipeline):
                 if not self.pipeline_config.async_pipeline:
                     for reward_cluster in self.rewards.values():
                         reward_cluster.load_states()
+                    if self.reward_model_cluster:
+                        self.reward_model_cluster.load_states()
 
                 if self.val_dataset and global_step % self.pipeline_config.eval_steps == 0:
                     with Timer(name="val_step", logger=None) as val_step_timer, \
