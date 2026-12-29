@@ -105,12 +105,21 @@ def agentic_reward_norm(batch: "DataProto", reward_normalization: RewardNormaliz
     norm_std_type = reward_normalization.norm_std_type
 
     all_scores = batch.batch["scores"].float()
+    batch_count = all_scores.numel()
     batch_mean = None
     batch_std = None
     if norm_mean_type == "batch":
-        batch_mean = all_scores.mean()
+        batch_mean = (
+            all_scores.mean()
+            if batch_count > 0
+            else torch.tensor(0.0, dtype=all_scores.dtype, device=all_scores.device)
+        )
     if norm_std_type == "batch":
-        batch_std = all_scores.std()
+        batch_std = (
+            all_scores.std()
+            if batch_count > 1
+            else torch.tensor(0.0, dtype=all_scores.dtype, device=all_scores.device)
+        )
 
     batch_list = []
     batch_grouped: Dict[str, DataProto] = {"default": batch}
@@ -130,14 +139,21 @@ def agentic_reward_norm(batch: "DataProto", reward_normalization: RewardNormaliz
 
         if norm_std_type == "batch":
             reward_std = batch_std
+            std_scope_count = batch_count
         elif norm_std_type == "group":
-            reward_std = scores_float.std()
+            std_scope_count = scores_float.numel()
+            reward_std = (
+                scores_float.std()
+                if std_scope_count > 1
+                else torch.tensor(0.0, dtype=scores_float.dtype, device=scores_float.device)
+            )
         else:
             reward_std = None
+            std_scope_count = 0
 
         if reward_std is not None:
-            # 处理单个元素或标准差为0的情况，避免除以0
-            if scores_float.numel() > 1 and reward_std.abs() > 1e-6:
+            # 处理单个元素或标准差为0的情况，避免除以0；仅在对应 std 统计范围样本数 <= 1 时归零
+            if std_scope_count > 1 and reward_std.abs() > 1e-6:
                 normalized_scores = (scores_float - reward_mean) / (reward_std + 1e-6)
             else:
                 normalized_scores = torch.zeros_like(scores_float)
@@ -159,10 +175,14 @@ def build_state_group(batch: "DataProto") -> "DataProto":
     batch_group_by_traj_group: Dict[str, DataProto] = batch.group_by(keys="traj_group_id")
     merged = []
     for traj_group_id, traj_group_batch in batch_group_by_traj_group.items():
+        traj_group_key = str(traj_group_id)
         batch_group_by_state: Dict[str, DataProto] = traj_group_batch.group_by(keys="state_hash")
         for state, state_batch in batch_group_by_state.items():
+            state_key = str(state)
+            # Length-prefixed composite key guarantees (traj_group_id, state) injectivity even if either contains '_' or ':'.
+            state_group_id = f"{len(traj_group_key)}:{traj_group_key}:{state_key}"
             state_batch.non_tensor_batch["state_group_id"] = np.array(
-                [state] * state_batch.batch.batch_size[0], dtype=object
+                [state_group_id] * state_batch.batch.batch_size[0], dtype=object
             )
             merged.append(state_batch)
     state_batch_size = [len(m) for m in merged]
@@ -182,25 +202,132 @@ def compute_response_level_rewards(batch: "DataProto", pipeline_config: AgenticC
     reward_metrics = {}
     if pipeline_config.adv_estimator == "gigpo":
         # ref: https://github.com/langfengQ/verl-agent/blob/e03bd502667c45172e8c093cc506db8438ae8ab5/gigpo/core_gigpo.py#L109
-        # step 1
-        episode_scores = torch.from_numpy(batch.non_tensor_batch["episode_scores"].astype(np.float32))
-        scores_to_group = DataProto.from_dict({"scores": episode_scores})
-        scores_to_group.non_tensor_batch = batch.non_tensor_batch
-        episode_rewards: torch.Tensor = agentic_reward_norm(
-            scores_to_group, reward_normalization=pipeline_config.reward_normalization
-        )
+        # step 1: deduplicate by traj_id (excluding padded rows) so longer episodes
+        # are not over-weighted in episode mean/std, then broadcast back to each turn row.
+        raw_episode_scores = batch.non_tensor_batch["episode_scores"]
+        if torch.is_tensor(raw_episode_scores):
+            episode_scores = raw_episode_scores.detach().float()
+        else:
+            episode_scores = torch.from_numpy(np.asarray(raw_episode_scores, dtype=np.float32))
+        num_rows = episode_scores.shape[0]
+        raw_padded = batch.non_tensor_batch.get("_rise_padded")
+        if raw_padded is not None:
+            padded_flags = [
+                bool(flag)
+                for flag in (raw_padded.tolist() if hasattr(raw_padded, "tolist") else raw_padded)
+            ]
+        else:
+            padded_flags = [False] * num_rows
+
+        if "traj_id" in batch.non_tensor_batch:
+            raw_traj_ids = batch.non_tensor_batch["traj_id"]
+            traj_id_list = raw_traj_ids.tolist() if hasattr(raw_traj_ids, "tolist") else list(raw_traj_ids)
+            traj_id_to_dedup_pos: Dict[str, int] = {}
+            dedup_indices: List[int] = []
+            for idx in range(num_rows):
+                if padded_flags[idx]:
+                    continue
+                tid = str(traj_id_list[idx])
+                if tid not in traj_id_to_dedup_pos:
+                    traj_id_to_dedup_pos[tid] = len(dedup_indices)
+                    dedup_indices.append(idx)
+
+            if dedup_indices:
+                dedup_idx_tensor = torch.as_tensor(dedup_indices, dtype=torch.long, device=episode_scores.device)
+                dedup_idx_np = np.asarray(dedup_indices, dtype=np.int64)
+                dedup_scores = episode_scores[dedup_idx_tensor]
+                dedup_non_tensor = {}
+                for key, val in batch.non_tensor_batch.items():
+                    if isinstance(val, np.ndarray):
+                        dedup_non_tensor[key] = val[dedup_idx_np]
+                    elif torch.is_tensor(val):
+                        dedup_non_tensor[key] = val[dedup_idx_tensor]
+                    else:
+                        dedup_non_tensor[key] = np.asarray([val[i] for i in dedup_indices], dtype=object)
+
+                scores_to_group = DataProto.from_dict({"scores": dedup_scores})
+                scores_to_group.non_tensor_batch = dedup_non_tensor
+                dedup_episode_rewards: torch.Tensor = agentic_reward_norm(
+                    scores_to_group, reward_normalization=pipeline_config.reward_normalization
+                )
+
+                episode_rewards = torch.zeros(
+                    (num_rows,),
+                    dtype=dedup_episode_rewards.dtype,
+                    device=dedup_episode_rewards.device,
+                )
+                valid_row_indices: List[int] = []
+                valid_dedup_positions: List[int] = []
+                for idx in range(num_rows):
+                    if padded_flags[idx]:
+                        continue
+                    valid_row_indices.append(idx)
+                    valid_dedup_positions.append(traj_id_to_dedup_pos[str(traj_id_list[idx])])
+                row_idx_t = torch.as_tensor(
+                    valid_row_indices, dtype=torch.long, device=dedup_episode_rewards.device
+                )
+                pos_idx_t = torch.as_tensor(
+                    valid_dedup_positions, dtype=torch.long, device=dedup_episode_rewards.device
+                )
+                episode_rewards[row_idx_t] = dedup_episode_rewards[pos_idx_t]
+            else:
+                episode_rewards = torch.zeros_like(episode_scores)
+        else:
+            valid_indices = [idx for idx in range(num_rows) if not padded_flags[idx]]
+            if len(valid_indices) == num_rows:
+                scores_to_group = DataProto.from_dict({"scores": episode_scores})
+                scores_to_group.non_tensor_batch = batch.non_tensor_batch
+                episode_rewards = agentic_reward_norm(
+                    scores_to_group, reward_normalization=pipeline_config.reward_normalization
+                )
+            elif valid_indices:
+                valid_idx_tensor = torch.as_tensor(valid_indices, dtype=torch.long, device=episode_scores.device)
+                valid_idx_np = np.asarray(valid_indices, dtype=np.int64)
+                valid_non_tensor = {
+                    key: (
+                        val[valid_idx_np]
+                        if isinstance(val, np.ndarray)
+                        else (
+                            val[valid_idx_tensor]
+                            if torch.is_tensor(val)
+                            else np.asarray([val[i] for i in valid_indices], dtype=object)
+                        )
+                    )
+                    for key, val in batch.non_tensor_batch.items()
+                }
+                scores_to_group = DataProto.from_dict({"scores": episode_scores[valid_idx_tensor]})
+                scores_to_group.non_tensor_batch = valid_non_tensor
+                valid_episode_rewards = agentic_reward_norm(
+                    scores_to_group, reward_normalization=pipeline_config.reward_normalization
+                )
+                episode_rewards = torch.zeros(
+                    (num_rows,),
+                    dtype=valid_episode_rewards.dtype,
+                    device=valid_episode_rewards.device,
+                )
+                row_idx_t = torch.as_tensor(valid_indices, dtype=torch.long, device=valid_episode_rewards.device)
+                episode_rewards[row_idx_t] = valid_episode_rewards
+            else:
+                episode_rewards = torch.zeros_like(episode_scores)
 
         # step 2
         batch = build_state_group(batch=batch)
 
         # step 3
+        rn_cfg = pipeline_config.reward_normalization
+        step_reward_norm_config = RewardNormalizationConfig(
+            grouping="state_group_id",
+            method=getattr(rn_cfg, "method", "identity"),
+            norm_mean_type=getattr(rn_cfg, "norm_mean_type", None),
+            norm_std_type=getattr(rn_cfg, "norm_std_type", None),
+            global_scale_factor=getattr(rn_cfg, "global_scale_factor", None),
+            global_shift_value=getattr(rn_cfg, "global_shift_value", None),
+        )
         scores_to_group = DataProto.from_dict({"scores": batch.batch["step_rewards"]})
         scores_to_group.non_tensor_batch = batch.non_tensor_batch
         step_rewards: torch.Tensor = agentic_reward_norm(
             batch=scores_to_group,
-            reward_normalization=RewardNormalizationConfig(
-                grouping="state_group_id", method=pipeline_config.reward_normalization.method
-            ),
+            reward_normalization=step_reward_norm_config,
         )
 
         batch.batch["response_level_rewards"] = (

@@ -436,7 +436,7 @@ def agg_loss(loss_mat: torch.Tensor, loss_mask: torch.Tensor, loss_agg_mode: str
     if loss_agg_mode == "token-mean":
         if weights is None:
             weights = torch.ones(loss_mask.shape[0], device=loss_mask.device)
-        loss = (loss_mat * weights.unsqueeze(-1)).sum() / batch_num_tokens
+        loss = masked_sum(loss_mat * weights.unsqueeze(-1), loss_mask) / (batch_num_tokens + 1e-8)
     elif loss_agg_mode == "seq-mean-token-sum":
         seq_losses = masked_sum(loss_mat, loss_mask, dim=-1)  # token-sum
         valid_samples = torch.any(loss_mask > 0, dim=-1).float()
@@ -768,7 +768,7 @@ def compute_skip_observation_gae(
     return advantages, returns
 
 
-def expand_to_token_level(data: "DataProto"):
+def expand_to_token_level(data: "DataProto", response_mask: Optional[torch.Tensor] = None):
     response_level_rewards = data.batch["response_level_rewards"].clone().detach()
     batch_size = data.batch.batch_size[0]
     # expand as token_level_rewards
@@ -781,9 +781,28 @@ def expand_to_token_level(data: "DataProto"):
         # than `max` of position_ids to calculate eos index
         position_ids = position_ids[:, 0]
     eos_mask_idx = torch.argmax(position_ids * attention_mask, dim=-1)  # (bsz,)
+    if response_mask is None and "response_mask" in data.batch.keys():
+        response_mask = data.batch["response_mask"]
+
+    target_idx = eos_mask_idx
+    if response_mask is not None and attention_mask.shape[1] > 1:
+        if response_mask.shape[1] == attention_mask.shape[1]:
+            resp_valid = response_mask[:, 1:] > 0
+        elif response_mask.shape[1] == attention_mask.shape[1] - 1:
+            resp_valid = response_mask > 0
+        else:
+            resp_valid = None
+        if resp_valid is not None:
+            has_resp = resp_valid.any(dim=-1)
+            # Strictly positive 1-based positions guarantee a unique maximum at the
+            # last response_mask == 1 token for every row with at least one valid token.
+            resp_positions = torch.arange(1, attention_mask.shape[1], device=resp_valid.device).unsqueeze(0)
+            last_resp_idx = torch.argmax(resp_positions * resp_valid.long(), dim=-1) + 1
+            target_idx = torch.where(has_resp, last_resp_idx, eos_mask_idx)
+
     token_level_rewards = torch.zeros_like(attention_mask, dtype=response_level_rewards.dtype)  # (bsz, seqlen)
 
-    token_level_rewards[torch.arange(batch_size), eos_mask_idx] = response_level_rewards
+    token_level_rewards[torch.arange(batch_size, device=token_level_rewards.device), target_idx] = response_level_rewards
 
     # select the response part
     token_level_rewards = token_level_rewards[:, 1:]

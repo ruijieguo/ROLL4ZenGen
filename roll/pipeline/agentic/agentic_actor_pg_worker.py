@@ -5,12 +5,22 @@ from roll.distributed.scheduler.protocol import DataProto
 from roll.pipeline.base_worker import ActorWorker as BaseActorWorker
 from roll.utils.functionals import masked_mean, agg_loss, compute_approx_kl
 from roll.pipeline.agentic.utils import compute_segment_masked_mean
-from roll.pipeline.agentic.agentic_pipeline import get_episode_scores
 from roll.utils.train_infer_corrections import compute_train_infer_correction
 from roll.platforms import current_platform
 
 
 class ActorWorker(BaseActorWorker):
+    @staticmethod
+    def _get_row_episode_scores(data: DataProto, device) -> torch.Tensor:
+        raw_scores = data.non_tensor_batch["episode_scores"]
+        if torch.is_tensor(raw_scores):
+            return raw_scores.to(device=device, dtype=torch.float32)
+        if hasattr(raw_scores, "astype"):
+            arr = raw_scores.astype(np.float32)
+        else:
+            arr = np.asarray(raw_scores, dtype=np.float32)
+        return torch.as_tensor(arr, dtype=torch.float32, device=device)
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         # 缓存PG变体的配置参数
@@ -297,7 +307,7 @@ class ActorWorker(BaseActorWorker):
         negative_weight = self._get_or_cache_config("topr_negative_weight", 1.0)
 
         # scores = data.batch['scores']dim=@).to(current_platform.device_type)
-        scores = get_episode_scores(data).to(current_platform.device_type)
+        scores = self._get_row_episode_scores(data, device=log_probs.device)
         positive_mask = (scores > 0).float()
         negative_mask = (scores <= 0).float()
 
@@ -507,7 +517,7 @@ class ActorWorker(BaseActorWorker):
         ratio = cached["ratio"]
         response_mask = cached["response_mask"]
 
-        scores = get_episode_scores(data).to(current_platform.device_type)
+        scores = self._get_row_episode_scores(data, device=response_mask.device)
         positive_mask = (scores > 0).float()
         negative_mask = (scores <= 0).float()
         positive_token_mask = positive_mask.unsqueeze(-1).expand_as(response_mask) * response_mask

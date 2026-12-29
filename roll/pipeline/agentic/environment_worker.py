@@ -212,6 +212,37 @@ class EnvironmentWorker(Worker):
                 tasks.append(loop.run_in_executor(pool, run_func, env_manager, DataProto(meta_info={"seed": seed})))
             
             await asyncio.gather(*tasks)
+        except BaseException:
+            # Interrupt all sibling env_managers before finally waits on pool/proxy_executor
+            # shutdown so threads blocked in proxy generation or bridge HTTP reads unblock immediately.
+            logger = getattr(self, "logger", None)
+            for env_id, env_manager in self.env_managers.items():
+                try:
+                    env_manager.running = False
+                except Exception:
+                    pass
+                abort_fn = getattr(env_manager, "abort_active_requests", None)
+                if callable(abort_fn):
+                    try:
+                        abort_fn()
+                    except Exception:
+                        if logger is not None:
+                            logger.warning(
+                                f"Failed to abort active requests for env_id={env_id} during rollout error cleanup",
+                                exc_info=True,
+                            )
+                runner = getattr(env_manager, "agent_runner", None)
+                teardown_fn = getattr(runner, "teardown", None)
+                if callable(teardown_fn):
+                    try:
+                        teardown_fn()
+                    except Exception:
+                        if logger is not None:
+                            logger.warning(
+                                f"Failed to teardown agent_runner for env_id={env_id} during rollout error cleanup",
+                                exc_info=True,
+                            )
+            raise
         finally:
             pool.shutdown()
             with self._lifecycle_lock:

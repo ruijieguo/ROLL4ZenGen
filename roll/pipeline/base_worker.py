@@ -405,7 +405,7 @@ class ActorWorker(Worker):
                 append_to_dict(metrics, pg_metrics)
 
             metrics["actor/lr"] = self.strategy.scheduler.get_last_lr()[0]
-            if one_step and self.worker_config.use_dynamic_batching_in_train:
+            if self.worker_config.use_dynamic_batching_in_train:
                 backward_steps = actual_optimizer_steps
             else:
                 backward_steps = data.batch.batch_size[0] * self.pipeline_config.ppo_epochs // backward_batch_size
@@ -889,7 +889,7 @@ class InferWorker(Worker):
         assert getattr(self, "strategy", None) is not None, "worker has no strategy to load"
         if self.rank_info.dp_rank in target_dp_ranks:
             # AST: AST_PRECONDITION(is_model_in_gpu is False) - verify strategy offloaded before load
-            is_loaded = self.strategy.is_model_in_gpu()
+            is_loaded = self.strategy.is_model_in_gpu
 
             assert is_loaded is False, (
                     f"Pre-condition: strategy must be offloaded before load_states_partial, "
