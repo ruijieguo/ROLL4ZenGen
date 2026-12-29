@@ -162,6 +162,13 @@ class _NumpyTensor:
     def clone(self) -> "_NumpyTensor":
         return _NumpyTensor(self._data.copy(), dtype=self.dtype, device=self.device)
 
+    def contiguous(self) -> "_NumpyTensor":
+        return _NumpyTensor(np.ascontiguousarray(self._data), dtype=self.dtype, device=self.device)
+
+    def square(self) -> "_NumpyTensor":
+        with np.errstate(over="ignore", invalid="ignore"):
+            return _NumpyTensor(np.square(self._data.astype(np.float32)), dtype="float32", device=self.device)
+
     def detach(self) -> "_NumpyTensor":
         return self
 
@@ -251,6 +258,13 @@ class _NumpyTensor:
 
     def clamp(self, min=None, max=None) -> "_NumpyTensor":
         return _NumpyTensor(np.clip(self._data, min, max), dtype=self.dtype, device=self.device)
+
+    def exp(self) -> "_NumpyTensor":
+        with np.errstate(over="ignore", invalid="ignore"):
+            return _NumpyTensor(np.exp(self._data.astype(np.float32)), dtype="float32", device=self.device)
+
+    def __pow__(self, other) -> "_NumpyTensor":
+        return _NumpyTensor(self._data ** _unwrap(other), dtype="float32", device=self.device)
 
     def __getitem__(self, item) -> "_NumpyTensor":
         return _NumpyTensor(self._data[_unwrap_index(item)], dtype=self.dtype, device=self.device)
@@ -488,11 +502,18 @@ def _install_fake_torch(monkeypatch):
     def _any(t, dim=None, keepdim=False):
         return t.any(dim=dim, keepdim=keepdim)
 
-    def _max(t):
+    def _max(t, other=None):
+        if other is not None:
+            return _NumpyTensor(np.maximum(_unwrap(t), _unwrap(other)), dtype=t.dtype, device=t.device)
         return t.max()
 
-    def _min(t):
+    def _min(t, other=None):
+        if other is not None:
+            return _NumpyTensor(np.minimum(_unwrap(t), _unwrap(other)), dtype=t.dtype, device=t.device)
         return t.min()
+
+    def _exp(t):
+        return t.exp()
 
     def _cat(tensors, dim=0):
         return _NumpyTensor(np.concatenate([_unwrap(t) for t in tensors], axis=dim), dtype=tensors[0].dtype)
@@ -562,6 +583,7 @@ def _install_fake_torch(monkeypatch):
         any=_any,
         max=_max,
         min=_min,
+        exp=_exp,
         cat=_cat,
         stack=_stack,
         diff=_diff,
@@ -1460,3 +1482,299 @@ def test_p1_8_environment_worker_aborts_and_tears_down_siblings_on_error(monkeyp
     }
     assert worker._rollout_loop_finished is True
     assert worker._proxy_executor is None
+
+
+# ---------------------------------------------------------------------------
+# 6. Codex H3 + DSH #3: EnvironmentWorker Pass-1 abort fan-out before Pass-2 bounded concurrent teardown
+# ---------------------------------------------------------------------------
+
+
+def test_h3_environment_worker_pass1_aborts_all_siblings_and_bounds_hanging_teardown(monkeypatch):
+    env_worker_mod = _load_environment_worker_module(monkeypatch)
+
+    worker = env_worker_mod.EnvironmentWorker.__new__(env_worker_mod.EnvironmentWorker)
+    worker.rank = 0
+    worker.logger = _FakeLogger()
+    worker._lifecycle_lock = threading.Lock()
+    worker._rollout_loop_started = False
+    worker._rollout_loop_finished = False
+    worker._proxy_executor = None
+    worker._cleanup_teardown_timeout_s = 0.25
+
+    events: list[tuple[int, str]] = []
+    events_lock = threading.Lock()
+    teardown_0_entered = threading.Event()
+    teardown_0_never_releases = threading.Event()
+    sibling1_unblocked = threading.Event()
+    sibling2_unblocked = threading.Event()
+
+    def _record(eid: int, kind: str) -> None:
+        with events_lock:
+            events.append((eid, kind))
+
+    class _HangingTeardownCrashManager:
+        def __init__(self):
+            self.running = True
+            self.agent_runner = SimpleNamespace(teardown=self._teardown)
+
+        def run_rollout_loop(self, data_proto):
+            time.sleep(0.03)
+            raise RuntimeError("boom-h3")
+
+        def abort_active_requests(self):
+            _record(0, "abort")
+
+        def _teardown(self):
+            _record(0, "teardown_start")
+            teardown_0_entered.set()
+            # Simulates a misbehaving / deadlocked custom teardown that never returns!
+            teardown_0_never_releases.wait(timeout=30.0)
+
+    class _AbortSiblingManager:
+        def __init__(self):
+            self.running = True
+            self.agent_runner = SimpleNamespace(teardown=self._teardown)
+
+        def run_rollout_loop(self, data_proto):
+            if not sibling1_unblocked.wait(timeout=10.0):
+                raise TimeoutError("sibling 1 hung")
+
+        def abort_active_requests(self):
+            _record(1, "abort")
+            sibling1_unblocked.set()
+
+        def _teardown(self):
+            _record(1, "teardown")
+
+    class _TeardownSiblingManager:
+        def __init__(self):
+            self.running = True
+            self.agent_runner = SimpleNamespace(teardown=self._teardown)
+
+        def run_rollout_loop(self, data_proto):
+            if not sibling2_unblocked.wait(timeout=10.0):
+                raise TimeoutError("sibling 2 hung")
+
+        def abort_active_requests(self):
+            _record(2, "abort")
+
+        def _teardown(self):
+            _record(2, "teardown")
+            sibling2_unblocked.set()
+
+    worker.env_managers = {
+        0: _HangingTeardownCrashManager(),
+        1: _AbortSiblingManager(),
+        2: _TeardownSiblingManager(),
+    }
+
+    t0 = time.monotonic()
+    with pytest.raises(RuntimeError, match="boom-h3"):
+        asyncio.run(worker.run_rollout_loop(seed=7))
+    elapsed = time.monotonic() - t0
+
+    # Must NOT hang on env_id=0's wedged teardown (bounded by _cleanup_teardown_timeout_s=0.25s)!
+    assert elapsed < 1.5, f"cleanup hung for {elapsed:.2f}s despite bounded teardown timeout"
+    assert teardown_0_entered.is_set()
+    assert sibling1_unblocked.is_set()
+    assert sibling2_unblocked.is_set()
+
+    # Pass 1 invariant: ALL three aborts happened strictly BEFORE ANY teardown started!
+    abort_indices = [idx for idx, (_, kind) in enumerate(events) if kind == "abort"]
+    teardown_indices = [idx for idx, (_, kind) in enumerate(events) if kind.startswith("teardown")]
+    assert len(abort_indices) == 3
+    assert len(teardown_indices) == 3
+    assert max(abort_indices) < min(teardown_indices), f"expected all aborts before teardowns: {events}"
+    # Release background daemon thread cleanly
+    teardown_0_never_releases.set()
+
+
+# ---------------------------------------------------------------------------
+# 7. DSH Minor #1: NaN-safe masked_sum/masked_mean + filtered batch_num_tokens
+# ---------------------------------------------------------------------------
+
+
+def test_dsh_minor1_masked_sum_mean_and_agg_loss_nan_inf_safe(monkeypatch):
+    fake_torch, _, functionals_mod, _ = _load_functionals_and_agentic_utils(monkeypatch)
+
+    # Masked-out positions contain NaN, +Inf, -Inf; active positions have finite values.
+    values = fake_torch.tensor(
+        [
+            [float("nan"), 2.0, float("inf"), 4.0],
+            [float("-inf"), 6.0, float("nan"), 8.0],
+        ],
+        dtype="float32",
+    )
+    mask = fake_torch.tensor(
+        [
+            [0, 1, 0, 1],
+            [0, 1, 0, 1],
+        ],
+        dtype="int64",
+    )
+
+    # masked_sum (global and per-dim) MUST ignore masked-out NaN/Inf!
+    assert functionals_mod.masked_sum(values, mask).item() == pytest.approx(20.0, rel=1e-5)
+    assert functionals_mod.masked_sum(values, mask, dim=-1).tolist() == pytest.approx([6.0, 14.0], rel=1e-5)
+
+    # masked_mean (global and per-dim) MUST ignore masked-out NaN/Inf!
+    assert functionals_mod.masked_mean(values, mask).item() == pytest.approx(5.0, rel=1e-5)
+    assert functionals_mod.masked_mean(values, mask, dim=-1).tolist() == pytest.approx([3.0, 7.0], rel=1e-5)
+
+    # Non-binary float mask weights are preserved while masked-out NaN/Inf stay exact 0.0!
+    float_mask = fake_torch.tensor(
+        [
+            [0.0, 0.5, 0.0, 2.0],
+            [0.0, 1.0, 0.0, 0.25],
+        ],
+        dtype="float32",
+    )
+    # Row 0: 0.5*2 + 2.0*4 = 9.0; Row 1: 1.0*6 + 0.25*8 = 8.0 -> total 17.0
+    assert functionals_mod.masked_sum(values, float_mask).item() == pytest.approx(17.0, rel=1e-5)
+    assert functionals_mod.masked_sum(values, float_mask, dim=-1).tolist() == pytest.approx([9.0, 8.0], rel=1e-5)
+
+    # All four agg_loss modes stay finite with NaN/Inf at masked-out positions!
+    for mode in ("token-mean", "seq-mean-token-sum", "seq-mean-token-mean", "seq-mean-token-sum-norm"):
+        out = functionals_mod.agg_loss(values, mask, loss_agg_mode=mode).item()
+        assert math.isfinite(out), f"agg_loss({mode}) produced non-finite {out}"
+    assert functionals_mod.agg_loss(values, mask, loss_agg_mode="token-mean").item() == pytest.approx(5.0, rel=1e-5)
+    assert functionals_mod.agg_loss(values, mask, loss_agg_mode="seq-mean-token-sum").item() == pytest.approx(10.0, rel=1e-5)
+    assert functionals_mod.agg_loss(values, mask, loss_agg_mode="seq-mean-token-mean").item() == pytest.approx(5.0, rel=1e-5)
+
+    # All-zero mask with NaN/Inf everywhere -> exact 0.0 (never NaN!)
+    zero_mask = fake_torch.zeros((2, 4), dtype="int64")
+    all_bad = fake_torch.tensor(
+        [[float("nan"), float("inf"), float("-inf"), float("nan")]] * 2,
+        dtype="float32",
+    )
+    assert functionals_mod.masked_sum(all_bad, zero_mask).item() == 0.0
+    assert functionals_mod.masked_sum(all_bad, zero_mask, dim=-1).tolist() == [0.0, 0.0]
+    assert functionals_mod.masked_mean(all_bad, zero_mask).item() == 0.0
+    assert functionals_mod.masked_mean(all_bad, zero_mask, dim=-1).tolist() == [0.0, 0.0]
+    for mode in ("token-mean", "seq-mean-token-sum", "seq-mean-token-mean", "seq-mean-token-sum-norm"):
+        out = functionals_mod.agg_loss(all_bad, zero_mask, loss_agg_mode=mode).item()
+        assert out == 0.0 and not math.isnan(out)
+
+
+def test_dsh_minor1_pg_worker_recomputes_filtered_batch_num_tokens_and_samples(monkeypatch):
+    fake_torch, _, _, pg_worker_mod = _load_base_worker_and_pg_worker(monkeypatch)
+
+    # Configure a minimal ActorWorker exercising real loss_func with enable_old_logprobs_recompute=False
+    worker = pg_worker_mod.ActorWorker.__new__(pg_worker_mod.ActorWorker)
+    worker.logger = _FakeLogger()
+    worker._pg_config_cache = {}
+    worker._cached_metrics = {}
+    worker.pipeline_config = SimpleNamespace(
+        enable_old_logprobs_recompute=False,
+        train_infer_correction=SimpleNamespace(is_weight=SimpleNamespace(enabled=False)),
+        ratio_type="token",
+        loss_agg_mode="token-mean",
+        pg_clip=0.2,
+        pg_clip_low=0.2,
+        pg_clip_high=0.2,
+        use_pg_clip_range=False,
+        dual_clip_loss=False,
+        use_kl_loss=False,
+        kl_loss_coef=0.0,
+        entropy_loss_coef=0.0,
+        actor_train=SimpleNamespace(pg_variant="vanilla"),
+    )
+
+    # 2 rows, shifted response_mask has 4 active tokens total (2 in row 0, 2 in row 1).
+    # log_probs = -2.0 on active tokens (and NaN on masked-out tokens!), advantages = 1.0 ->
+    # vanilla pg_loss = -log_probs * advantages = +2.0 on active tokens.
+    log_probs = fake_torch.tensor(
+        [
+            [float("nan"), -2.0, -2.0, float("inf")],
+            [float("nan"), -4.0, -4.0, float("-inf")],
+        ],
+        dtype="float32",
+    )
+    old_log_probs = fake_torch.tensor(
+        [
+            [0.0, -2.0, -2.0, 0.0],
+            [0.0, -4.0, -4.0, 0.0],
+        ],
+        dtype="float32",
+    )
+    ref_log_probs = old_log_probs.clone()
+    advantages = fake_torch.ones((2, 4), dtype="float32")
+    # Unshifted response_mask has length 5; response_mask[:, 1:] is [[0,1,1,0],[0,1,1,0]] (4 tokens)
+    raw_rm = fake_torch.tensor(
+        [
+            [0, 0, 1, 1, 0],
+            [0, 0, 1, 1, 0],
+        ],
+        dtype="int64",
+    )
+
+    worker.strategy = SimpleNamespace(
+        op_compute_log_probs=lambda logits, input_ids, attention_mask: log_probs,
+    )
+    worker.get_old_log_probs_with_cache = lambda data, lp: old_log_probs
+
+    # Case 1: filter_mask keeps ONLY row 0 (2 tokens), drops ALL of row 1 (2 tokens, 1 sample).
+    # Before fix: denominator stayed 4 -> pg_loss = (2+2)/4 = 1.0 (2x too small!).
+    # After fix: denominator updated to 4 - 2 = 2 -> pg_loss = (2+2)/2 = 2.0 (exact active mean!).
+    filter_row0_only = fake_torch.tensor(
+        [
+            [1, 1, 1, 1],
+            [0, 0, 0, 0],
+        ],
+        dtype="int64",
+    )
+    monkeypatch.setattr(
+        pg_worker_mod,
+        "compute_train_infer_correction",
+        lambda **kw: (fake_torch.ones((2, 4), dtype="float32"), filter_row0_only, {}),
+    )
+
+    orig_bnt = {"response_mask": fake_torch.tensor(4, dtype="int64")}
+    orig_gvs = {"response_mask": fake_torch.tensor(2, dtype="int64")}
+    data = _FakeDataProto.from_dict(
+        tensors={
+            "input_ids": fake_torch.zeros((2, 5), dtype="int64"),
+            "response_mask": raw_rm,
+            "ref_log_probs": ref_log_probs,
+            "advantages": advantages,
+        },
+        non_tensors={"episode_scores": np.array([1.0, -1.0], dtype=object)},
+        meta_info={
+            "batch_num_tokens": orig_bnt,
+            "global_valid_samples": orig_gvs,
+        },
+    )
+    total_loss, metrics = worker.loss_func(data, output_tensor=fake_torch.zeros((2, 5, 2)))
+    assert total_loss.item() == pytest.approx(2.0, rel=1e-5)
+    assert math.isfinite(metrics["actor/ratio_max@max"])
+    assert math.isfinite(metrics["actor/ratio_min@min"])
+    # Original meta_info dicts MUST NOT be mutated in-place!
+    assert orig_bnt["response_mask"].item() == 4
+    assert orig_gvs["response_mask"].item() == 2
+
+    # Case 2: seq-mean-token-sum also reflects filtered global_valid_samples (1 surviving sequence -> 4.0 / 1 = 4.0)
+    worker.pipeline_config.loss_agg_mode = "seq-mean-token-sum"
+    total_loss_seq, _ = worker.loss_func(data, output_tensor=fake_torch.zeros((2, 5, 2)))
+    assert total_loss_seq.item() == pytest.approx(4.0, rel=1e-5)
+
+    # Case 3: filter_mask drops ALL tokens -> denominator 0, loss exact 0.0 (no NaN!)
+    worker.pipeline_config.loss_agg_mode = "token-mean"
+    monkeypatch.setattr(
+        pg_worker_mod,
+        "compute_train_infer_correction",
+        lambda **kw: (fake_torch.ones((2, 4), dtype="float32"), fake_torch.zeros((2, 4), dtype="int64"), {}),
+    )
+    total_loss_zero, _ = worker.loss_func(data, output_tensor=fake_torch.zeros((2, 5, 2)))
+    assert total_loss_zero.item() == 0.0 and not math.isnan(total_loss_zero.item())
+
+    # Case 4: No tokens filtered under multi-microbatch (global batch_num_tokens=12 > local 4) -> preserves global 12!
+    monkeypatch.setattr(
+        pg_worker_mod,
+        "compute_train_infer_correction",
+        lambda **kw: (fake_torch.ones((2, 4), dtype="float32"), fake_torch.ones((2, 4), dtype="int64"), {}),
+    )
+    data.meta_info["batch_num_tokens"] = {"response_mask": 12}
+    data.meta_info["global_valid_samples"] = {"response_mask": 6}
+    total_loss_mb, _ = worker.loss_func(data, output_tensor=fake_torch.zeros((2, 5, 2)))
+    # Active sum = 2 + 2 + 4 + 4 = 12; global denominator = 12 -> 1.0
+    assert total_loss_mb.item() == pytest.approx(1.0, rel=1e-5)

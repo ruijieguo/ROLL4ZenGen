@@ -245,7 +245,8 @@ def compute_approx_kl(
         raise NotImplementedError
 
     if action_mask is not None:
-        return log_ratio * action_mask
+        safe_log_ratio = torch.where(action_mask.bool(), log_ratio, torch.zeros_like(log_ratio))
+        return safe_log_ratio * action_mask
 
     return log_ratio
 
@@ -466,18 +467,22 @@ def agg_loss(loss_mat: torch.Tensor, loss_mask: torch.Tensor, loss_agg_mode: str
 
 
 def masked_mean(tensor: torch.Tensor, mask: torch.Tensor, dim: int = None) -> torch.Tensor:
+    safe_tensor = torch.where(mask.bool(), tensor, torch.zeros_like(tensor))
+    masked = safe_tensor * mask
     if dim is not None:
         mask_sum = mask.sum(axis=dim)
-        return torch.where(mask_sum > 0, (tensor * mask).sum(axis=dim) / (mask_sum + 1e-8), torch.zeros_like(mask_sum))
+        return torch.where(mask_sum > 0, masked.sum(axis=dim) / (mask_sum + 1e-8), torch.zeros_like(mask_sum))
     else:
-        return (tensor * mask).sum() / (mask.sum() + 1e-8)
+        return masked.sum() / (mask.sum() + 1e-8)
 
 def masked_sum(tensor: torch.Tensor, mask: torch.Tensor, dim: int = None) -> torch.Tensor:
+    safe_tensor = torch.where(mask.bool(), tensor, torch.zeros_like(tensor))
+    masked = safe_tensor * mask
     if dim is not None:
         mask_sum = mask.sum(axis=dim)
-        return torch.where(mask_sum > 0, (tensor * mask).sum(axis=dim), torch.zeros_like(mask_sum))
+        return torch.where(mask_sum > 0, masked.sum(axis=dim), torch.zeros_like(mask_sum))
     else:
-        return (tensor * mask).sum()
+        return masked.sum()
 
 
 def masked_var(values, mask, unbiased=True):
