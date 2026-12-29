@@ -59,7 +59,6 @@ class ActorWorker(BaseActorWorker):
 
         train_infer_metric = {}
         if not self.pipeline_config.enable_old_logprobs_recompute:
-            raw_response_mask = response_mask
             train_infer_is_weight, filter_mask, train_infer_metric = compute_train_infer_correction(
                 cfg=self.pipeline_config.train_infer_correction,
                 response_mask=response_mask,
@@ -69,34 +68,12 @@ class ActorWorker(BaseActorWorker):
                 global_valid_tokens=batch_num_tokens['response_mask'],
             )
 
-            # Apply filter mask to response_mask and keep token/sample denominators aligned
-            # with the filtered mask (without mutating data.meta_info in-place).
+            # Apply filter mask to response_mask while keeping the global cross-microbatch
+            # denominators (`batch_num_tokens`, `global_valid_samples`) uniform across every
+            # microbatch and DP rank (mutating them per-microbatch would skew relative gradient
+            # weights across microbatches; global filtered denominators apply when
+            # `enable_old_logprobs_recompute=True` pre-filters before microbatch splitting).
             response_mask = response_mask.long() * filter_mask.long()
-            dropped_tokens = raw_response_mask.sum() - response_mask.sum()
-            if dropped_tokens.item() > 0:
-                batch_num_tokens = dict(batch_num_tokens)
-                orig_tokens = batch_num_tokens['response_mask']
-                if torch.is_tensor(orig_tokens):
-                    batch_num_tokens['response_mask'] = torch.clamp(
-                        orig_tokens - dropped_tokens.to(device=orig_tokens.device, dtype=orig_tokens.dtype),
-                        min=0,
-                    )
-                else:
-                    batch_num_tokens['response_mask'] = max(0, orig_tokens - dropped_tokens.item())
-
-            raw_samples = torch.any(raw_response_mask > 0, dim=-1).sum()
-            filtered_samples = torch.any(response_mask > 0, dim=-1).sum()
-            dropped_samples = raw_samples - filtered_samples
-            if dropped_samples.item() > 0:
-                global_valid_samples = dict(global_valid_samples)
-                orig_samples = global_valid_samples['response_mask']
-                if torch.is_tensor(orig_samples):
-                    global_valid_samples['response_mask'] = torch.clamp(
-                        orig_samples - dropped_samples.to(device=orig_samples.device, dtype=orig_samples.dtype),
-                        min=0,
-                    )
-                else:
-                    global_valid_samples['response_mask'] = max(0, orig_samples - dropped_samples.item())
         else:
             train_infer_is_weight = data.batch['train_infer_is_weight']
 

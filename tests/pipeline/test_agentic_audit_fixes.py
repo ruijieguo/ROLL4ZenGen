@@ -1656,10 +1656,87 @@ def test_dsh_minor1_masked_sum_mean_and_agg_loss_nan_inf_safe(monkeypatch):
         assert out == 0.0 and not math.isnan(out)
 
 
-def test_dsh_minor1_pg_worker_recomputes_filtered_batch_num_tokens_and_samples(monkeypatch):
+def test_codex_r2_2_environment_worker_local_interrupt_before_blocking_abort_and_bounded_shutdown(monkeypatch):
+    env_worker_mod = _load_environment_worker_module(monkeypatch)
+
+    worker = env_worker_mod.EnvironmentWorker.__new__(env_worker_mod.EnvironmentWorker)
+    worker.rank = 0
+    worker.logger = _FakeLogger()
+    worker._lifecycle_lock = threading.Lock()
+    worker._rollout_loop_started = False
+    worker._rollout_loop_finished = False
+    worker._cleanup_teardown_timeout_s = 0.2
+
+    events: list[tuple[int, str]] = []
+    events_lock = threading.Lock()
+    release_wedged = threading.Event()
+    sibling1_local_unblocked = threading.Event()
+
+    def _record(eid: int, kind: str) -> None:
+        with events_lock:
+            events.append((eid, kind))
+
+    class _WedgedAbortCrashManager:
+        def __init__(self):
+            self.running = True
+            self.agent_runner = SimpleNamespace(
+                interrupt=lambda: _record(0, "local_interrupt"),
+                teardown=lambda: _record(0, "teardown"),
+            )
+
+        def run_rollout_loop(self, data_proto):
+            time.sleep(0.02)
+            raise RuntimeError("boom-r2-2")
+
+        def abort_active_requests(self):
+            _record(0, "remote_abort_start")
+            # Simulates router.py:539 ray.get() hanging with no timeout!
+            release_wedged.wait(timeout=30.0)
+
+    class _SiblingManager:
+        def __init__(self):
+            self.running = True
+            self.agent_runner = SimpleNamespace(
+                interrupt=self._interrupt,
+                teardown=lambda: _record(1, "teardown"),
+            )
+
+        def _interrupt(self):
+            _record(1, "local_interrupt")
+            sibling1_local_unblocked.set()
+
+        def run_rollout_loop(self, data_proto):
+            # Simulates a stuck task in pool that never finishes even after interrupt
+            release_wedged.wait(timeout=30.0)
+
+        def abort_active_requests(self):
+            _record(1, "remote_abort")
+
+    proxy_exec = ThreadPoolExecutor(max_workers=1)
+    proxy_exec.submit(lambda: release_wedged.wait(timeout=30.0))
+    worker._proxy_executor = proxy_exec
+    worker.env_managers = {0: _WedgedAbortCrashManager(), 1: _SiblingManager()}
+
+    t0 = time.monotonic()
+    with pytest.raises(RuntimeError, match="boom-r2-2"):
+        asyncio.run(worker.run_rollout_loop(seed=9))
+    elapsed = time.monotonic() - t0
+
+    # Must complete within bounded timeouts (4 bounded phases * 0.2s << 30s!)
+    assert elapsed < 2.0, f"fatal cleanup hung for {elapsed:.2f}s"
+    assert sibling1_local_unblocked.is_set()
+    # ALL local interrupts happened strictly BEFORE any remote abort started!
+    local_indices = [i for i, (_, k) in enumerate(events) if k == "local_interrupt"]
+    remote_indices = [i for i, (_, k) in enumerate(events) if k.startswith("remote_abort")]
+    assert len(local_indices) == 2
+    assert len(remote_indices) == 2
+    assert max(local_indices) < min(remote_indices), f"expected local interrupts before remote aborts: {events}"
+    release_wedged.set()
+
+
+def test_codex_r2_3_pg_worker_preserves_uniform_global_denominator_across_microbatches(monkeypatch):
     fake_torch, _, _, pg_worker_mod = _load_base_worker_and_pg_worker(monkeypatch)
 
-    # Configure a minimal ActorWorker exercising real loss_func with enable_old_logprobs_recompute=False
     worker = pg_worker_mod.ActorWorker.__new__(pg_worker_mod.ActorWorker)
     worker.logger = _FakeLogger()
     worker._pg_config_cache = {}
@@ -1680,101 +1757,67 @@ def test_dsh_minor1_pg_worker_recomputes_filtered_batch_num_tokens_and_samples(m
         actor_train=SimpleNamespace(pg_variant="vanilla"),
     )
 
-    # 2 rows, shifted response_mask has 4 active tokens total (2 in row 0, 2 in row 1).
-    # log_probs = -2.0 on active tokens (and NaN on masked-out tokens!), advantages = 1.0 ->
-    # vanilla pg_loss = -log_probs * advantages = +2.0 on active tokens.
-    log_probs = fake_torch.tensor(
-        [
-            [float("nan"), -2.0, -2.0, float("inf")],
-            [float("nan"), -4.0, -4.0, float("-inf")],
-        ],
-        dtype="float32",
-    )
-    old_log_probs = fake_torch.tensor(
-        [
-            [0.0, -2.0, -2.0, 0.0],
-            [0.0, -4.0, -4.0, 0.0],
-        ],
-        dtype="float32",
-    )
+    # Global batch has 2 microbatches with 2 active tokens each (4 global tokens total, 2 global samples).
+    # Per-token vanilla loss = +2.0 on every active token; masked positions have NaN/Inf.
+    log_probs = fake_torch.tensor([[float("nan"), -2.0, -2.0, float("inf")]], dtype="float32")
+    old_log_probs = fake_torch.tensor([[0.0, -2.0, -2.0, 0.0]], dtype="float32")
     ref_log_probs = old_log_probs.clone()
-    advantages = fake_torch.ones((2, 4), dtype="float32")
-    # Unshifted response_mask has length 5; response_mask[:, 1:] is [[0,1,1,0],[0,1,1,0]] (4 tokens)
-    raw_rm = fake_torch.tensor(
-        [
-            [0, 0, 1, 1, 0],
-            [0, 0, 1, 1, 0],
-        ],
-        dtype="int64",
-    )
+    advantages = fake_torch.ones((1, 4), dtype="float32")
+    raw_rm = fake_torch.tensor([[0, 0, 1, 1, 0]], dtype="int64")
 
     worker.strategy = SimpleNamespace(
         op_compute_log_probs=lambda logits, input_ids, attention_mask: log_probs,
     )
     worker.get_old_log_probs_with_cache = lambda data, lp: old_log_probs
 
-    # Case 1: filter_mask keeps ONLY row 0 (2 tokens), drops ALL of row 1 (2 tokens, 1 sample).
-    # Before fix: denominator stayed 4 -> pg_loss = (2+2)/4 = 1.0 (2x too small!).
-    # After fix: denominator updated to 4 - 2 = 2 -> pg_loss = (2+2)/2 = 2.0 (exact active mean!).
-    filter_row0_only = fake_torch.tensor(
-        [
-            [1, 1, 1, 1],
-            [0, 0, 0, 0],
-        ],
-        dtype="int64",
-    )
-    monkeypatch.setattr(
-        pg_worker_mod,
-        "compute_train_infer_correction",
-        lambda **kw: (fake_torch.ones((2, 4), dtype="float32"), filter_row0_only, {}),
-    )
-
     orig_bnt = {"response_mask": fake_torch.tensor(4, dtype="int64")}
     orig_gvs = {"response_mask": fake_torch.tensor(2, dtype="int64")}
     data = _FakeDataProto.from_dict(
         tensors={
-            "input_ids": fake_torch.zeros((2, 5), dtype="int64"),
+            "input_ids": fake_torch.zeros((1, 5), dtype="int64"),
             "response_mask": raw_rm,
             "ref_log_probs": ref_log_probs,
             "advantages": advantages,
         },
-        non_tensors={"episode_scores": np.array([1.0, -1.0], dtype=object)},
+        non_tensors={"episode_scores": np.array([1.0], dtype=object)},
         meta_info={
             "batch_num_tokens": orig_bnt,
             "global_valid_samples": orig_gvs,
         },
     )
-    total_loss, metrics = worker.loss_func(data, output_tensor=fake_torch.zeros((2, 5, 2)))
-    assert total_loss.item() == pytest.approx(2.0, rel=1e-5)
-    assert math.isfinite(metrics["actor/ratio_max@max"])
-    assert math.isfinite(metrics["actor/ratio_min@min"])
-    # Original meta_info dicts MUST NOT be mutated in-place!
+
+    # Microbatch 0 filters 1 of 2 tokens (keeps 1 token -> sum = 2.0);
+    # Microbatch 1 filters 0 of 2 tokens (keeps 2 tokens -> sum = 4.0).
+    # Both MUST divide by the SAME global denominator 4 -> 0.5 and 1.0 (exact 1:2 ratio, zero skew!).
+    filter_mb0 = fake_torch.tensor([[1, 1, 0, 1]], dtype="int64")
+    monkeypatch.setattr(
+        pg_worker_mod,
+        "compute_train_infer_correction",
+        lambda **kw: (fake_torch.ones((1, 4), dtype="float32"), filter_mb0, {}),
+    )
+    loss_mb0, metrics_mb0 = worker.loss_func(data, output_tensor=fake_torch.zeros((1, 5, 2)))
+    assert loss_mb0.item() == pytest.approx(2.0 / 4.0, rel=1e-5)
+    assert math.isfinite(metrics_mb0["actor/ratio_max@max"])
+    assert math.isfinite(metrics_mb0["actor/ratio_min@min"])
+
+    filter_mb1 = fake_torch.ones((1, 4), dtype="int64")
+    monkeypatch.setattr(
+        pg_worker_mod,
+        "compute_train_infer_correction",
+        lambda **kw: (fake_torch.ones((1, 4), dtype="float32"), filter_mb1, {}),
+    )
+    loss_mb1, _ = worker.loss_func(data, output_tensor=fake_torch.zeros((1, 5, 2)))
+    assert loss_mb1.item() == pytest.approx(4.0 / 4.0, rel=1e-5)
+    # Exact 1:2 microbatch weight ratio (previous per-microbatch subtraction gave 2/3 vs 4/4 = 2:3!)
+    assert (loss_mb0.item() / loss_mb1.item()) == pytest.approx(0.5, rel=1e-5)
     assert orig_bnt["response_mask"].item() == 4
     assert orig_gvs["response_mask"].item() == 2
 
-    # Case 2: seq-mean-token-sum also reflects filtered global_valid_samples (1 surviving sequence -> 4.0 / 1 = 4.0)
-    worker.pipeline_config.loss_agg_mode = "seq-mean-token-sum"
-    total_loss_seq, _ = worker.loss_func(data, output_tensor=fake_torch.zeros((2, 5, 2)))
-    assert total_loss_seq.item() == pytest.approx(4.0, rel=1e-5)
-
-    # Case 3: filter_mask drops ALL tokens -> denominator 0, loss exact 0.0 (no NaN!)
-    worker.pipeline_config.loss_agg_mode = "token-mean"
+    # All tokens filtered -> exact 0.0 (never NaN!)
     monkeypatch.setattr(
         pg_worker_mod,
         "compute_train_infer_correction",
-        lambda **kw: (fake_torch.ones((2, 4), dtype="float32"), fake_torch.zeros((2, 4), dtype="int64"), {}),
+        lambda **kw: (fake_torch.ones((1, 4), dtype="float32"), fake_torch.zeros((1, 4), dtype="int64"), {}),
     )
-    total_loss_zero, _ = worker.loss_func(data, output_tensor=fake_torch.zeros((2, 5, 2)))
-    assert total_loss_zero.item() == 0.0 and not math.isnan(total_loss_zero.item())
-
-    # Case 4: No tokens filtered under multi-microbatch (global batch_num_tokens=12 > local 4) -> preserves global 12!
-    monkeypatch.setattr(
-        pg_worker_mod,
-        "compute_train_infer_correction",
-        lambda **kw: (fake_torch.ones((2, 4), dtype="float32"), fake_torch.ones((2, 4), dtype="int64"), {}),
-    )
-    data.meta_info["batch_num_tokens"] = {"response_mask": 12}
-    data.meta_info["global_valid_samples"] = {"response_mask": 6}
-    total_loss_mb, _ = worker.loss_func(data, output_tensor=fake_torch.zeros((2, 5, 2)))
-    # Active sum = 2 + 2 + 4 + 4 = 12; global denominator = 12 -> 1.0
-    assert total_loss_mb.item() == pytest.approx(1.0, rel=1e-5)
+    loss_zero, _ = worker.loss_func(data, output_tensor=fake_torch.zeros((1, 5, 2)))
+    assert loss_zero.item() == 0.0 and not math.isnan(loss_zero.item())

@@ -202,6 +202,7 @@ class EnvironmentWorker(Worker):
         def run_without_profiler(env_manager, data_proto):
             return env_manager.run_rollout_loop(data_proto)
         
+        rollout_failed = False
         try:
             tasks = []
             for env_id, env_manager in self.env_managers.items():
@@ -213,45 +214,55 @@ class EnvironmentWorker(Worker):
             
             await asyncio.gather(*tasks)
         except BaseException:
-            # Pass 1: immediate non-blocking fan-out across all sibling env_managers so every
-            # sibling stops and aborts active requests before any teardown runs.
+            rollout_failed = True
             logger = getattr(self, "logger", None)
+            cleanup_timeout = float(getattr(self, "_cleanup_teardown_timeout_s", 5.0))
+
+            # Pass 1a: strictly local, non-blocking fan-out across ALL siblings first —
+            # stop running and interrupt local sockets before any potentially blocking
+            # remote proxy abort RPC or teardown runs.
             for env_id, env_manager in self.env_managers.items():
                 try:
                     env_manager.running = False
                 except Exception:
                     pass
-                abort_fn = getattr(env_manager, "abort_active_requests", None)
-                if callable(abort_fn):
+                interrupt_local_fn = getattr(env_manager, "interrupt_local", None)
+                if callable(interrupt_local_fn):
                     try:
-                        abort_fn()
+                        interrupt_local_fn()
                     except Exception:
                         if logger is not None:
                             logger.warning(
-                                f"Failed to abort active requests for env_id={env_id} during rollout error cleanup",
+                                f"Failed local interrupt for env_id={env_id} during rollout error cleanup",
                                 exc_info=True,
                             )
-            # Pass 2: run all sibling agent_runner.teardown() concurrently off the event loop
-            # with a bounded timeout so no single slow/hanging teardown freezes cleanup.
-            teardown_targets = []
-            for env_id, env_manager in self.env_managers.items():
-                runner = getattr(env_manager, "agent_runner", None)
-                teardown_fn = getattr(runner, "teardown", None)
-                if callable(teardown_fn):
-                    teardown_targets.append((env_id, teardown_fn))
-            if teardown_targets:
-                teardown_timeout = float(getattr(self, "_cleanup_teardown_timeout_s", 5.0))
-                done_futures = []
-                sem = threading.Semaphore(min(len(teardown_targets), 32))
+                else:
+                    runner = getattr(env_manager, "agent_runner", None)
+                    interrupt_fn = getattr(runner, "interrupt", None)
+                    if callable(interrupt_fn):
+                        try:
+                            interrupt_fn()
+                        except Exception:
+                            if logger is not None:
+                                logger.warning(
+                                    f"Failed agent_runner.interrupt for env_id={env_id} during rollout error cleanup",
+                                    exc_info=True,
+                                )
 
-                def _run_teardown(eid, fn, fut):
+            def _run_concurrent_bounded_phase(targets, phase_name: str):
+                if not targets:
+                    return None
+                done_futures = []
+                sem = threading.Semaphore(min(len(targets), 32))
+
+                def _invoke(eid, fn, fut):
                     try:
                         with sem:
                             fn()
                     except Exception:
                         if logger is not None:
                             logger.warning(
-                                f"Failed to teardown agent_runner for env_id={eid} during rollout error cleanup",
+                                f"Failed {phase_name} for env_id={eid} during rollout error cleanup",
                                 exc_info=True,
                             )
                     finally:
@@ -261,36 +272,92 @@ class EnvironmentWorker(Worker):
                         except RuntimeError:
                             pass
 
-                for eid, fn in teardown_targets:
+                for eid, fn in targets:
                     fut = loop.create_future()
                     done_futures.append(fut)
                     t = threading.Thread(
-                        target=_run_teardown,
+                        target=_invoke,
                         args=(eid, fn, fut),
-                        name=f"env-teardown-{eid}",
+                        name=f"env-{phase_name}-{eid}",
                         daemon=True,
                     )
                     t.start()
+                return asyncio.wait_for(
+                    asyncio.gather(*done_futures, return_exceptions=True),
+                    timeout=cleanup_timeout,
+                )
+
+            # Pass 1b: concurrent off-loop bounded abort_active_requests() across all siblings
+            # (prevents a wedged remote ray.get in one sibling from delaying others or freezing the loop).
+            abort_targets = []
+            for env_id, env_manager in self.env_managers.items():
+                abort_fn = getattr(env_manager, "abort_active_requests", None)
+                if callable(abort_fn):
+                    abort_targets.append((env_id, abort_fn))
+            abort_coro = _run_concurrent_bounded_phase(abort_targets, "abort")
+            if abort_coro is not None:
                 try:
-                    await asyncio.wait_for(
-                        asyncio.gather(*done_futures, return_exceptions=True),
-                        timeout=teardown_timeout,
-                    )
+                    await abort_coro
                 except asyncio.TimeoutError:
                     if logger is not None:
                         logger.warning(
-                            f"Timed out after {teardown_timeout}s waiting for agent_runner teardown "
+                            f"Timed out after {cleanup_timeout}s waiting for sibling abort_active_requests "
+                            "during rollout error cleanup"
+                        )
+
+            # Pass 2: concurrent off-loop bounded agent_runner.teardown() across all siblings.
+            teardown_targets = []
+            for env_id, env_manager in self.env_managers.items():
+                runner = getattr(env_manager, "agent_runner", None)
+                teardown_fn = getattr(runner, "teardown", None)
+                if callable(teardown_fn):
+                    teardown_targets.append((env_id, teardown_fn))
+            teardown_coro = _run_concurrent_bounded_phase(teardown_targets, "teardown")
+            if teardown_coro is not None:
+                try:
+                    await teardown_coro
+                except asyncio.TimeoutError:
+                    if logger is not None:
+                        logger.warning(
+                            f"Timed out after {cleanup_timeout}s waiting for agent_runner teardown "
                             "during rollout error cleanup"
                         )
             raise
         finally:
-            pool.shutdown()
+            def _shutdown_executor(executor, name: str) -> None:
+                if not rollout_failed:
+                    executor.shutdown(wait=True)
+                    return
+                grace = float(getattr(self, "_cleanup_teardown_timeout_s", 5.0))
+                done = threading.Event()
+
+                def _wait_shut() -> None:
+                    try:
+                        executor.shutdown(wait=True, cancel_futures=True)
+                    finally:
+                        done.set()
+
+                t = threading.Thread(target=_wait_shut, name=f"env-shutdown-{name}", daemon=True)
+                t.start()
+                if not done.wait(timeout=grace):
+                    try:
+                        executor.shutdown(wait=False, cancel_futures=True)
+                    except Exception:
+                        pass
+                    logger = getattr(self, "logger", None)
+                    if logger is not None:
+                        logger.warning(
+                            f"Timed out after {grace}s waiting for {name} executor shutdown "
+                            "during rollout error cleanup"
+                        )
+
+            _shutdown_executor(pool, "pool")
             with self._lifecycle_lock:
                 self._rollout_loop_finished = True
                 proxy_executor = self._proxy_executor
                 self._proxy_executor = None
             if proxy_executor is not None:
-                proxy_executor.shutdown(wait=True)
+                _shutdown_executor(proxy_executor, "proxy")
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL, clear_cache=False)
     async def update_step(self, global_step, trace_meta):
